@@ -68,6 +68,9 @@ public:
 
 class LRUBuffer {
 private:
+  LRUBuffer(const LRUBuffer &) = delete;
+  LRUBuffer &operator=(const LRUBuffer &) = delete;
+
   frame_t *head{nullptr};
   frame_t *tail{nullptr};
   uint64_t frames_used{0};
@@ -169,6 +172,17 @@ public:
       curr = curr->next;
     }
     cout << dec << endl;
+  }
+
+  ~LRUBuffer() {
+    frame_t *curr = head;
+    while (curr != nullptr) {
+      frame_t *next = curr->next;
+      delete curr;
+      curr = next;
+    }
+    head = nullptr;
+    tail = nullptr;
   }
 };
 
