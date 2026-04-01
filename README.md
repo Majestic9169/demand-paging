@@ -4,16 +4,16 @@ This was originally a lab assignment for our OS course that was suppposed to sim
 
 | input | output |
 | ----- | ------ |
-| ![forest](./assets/1000x665_forest.jpeg) | ![forest blut](./assets/forest_blur.jpg)
-| ![miku](./assets/1920x1080_miku.jpg) | ![miku blur](./assets/miku_blur.jpg)
-| ![galaxy](./assets/1920x1280_galaxy.jpg) | ![miku blur](./assets/galaxy_blur.jpg)
+| ![forest](./assets/1000x665_forest.png) | ![forest blut](./assets/forest_blur.png)
+| ![miku](./assets/1920x1080_miku.png) | ![miku blur](./assets/miku_blur.png)
+| ![galaxy](./assets/1920x1280_galaxy.png) | ![miku blur](./assets/galaxy_blur.png)
 
 ## Usage
 
 The single [`LRU.cpp`](./LRU.cpp) file is required and an image to go with it. The image must be in the [PPM P6](https://en.wikipedia.org/wiki/Netpbm) format. Sample images are provided in [`assets/`](./assets/). To convert them to `.ppm` do the following
 
 ```bash
-ffmpeg -i ./assets/1920x1080_miku.jpg infile.ppm
+ffmpeg -i ./assets/1920x1080_miku.png infile.ppm
 ```
 
 To compile from source and run the program you can run the below command
@@ -23,7 +23,7 @@ g++ LRU.cpp -o LRU
 ./LRU -k 5 f 32 -s 3 infile.ppm
 ```
 
-The result will be stored back as `.ppm` which you can view with image viewer that supports it, for example [sxiv](https://wiki.archlinux.org/title/Sxiv) or you can just convert it back to `.jpg`
+The result will be stored back as `.ppm` which you can view with image viewer that supports it, for example [sxiv](https://wiki.archlinux.org/title/Sxiv) or you can just convert it back to `.png`
 
 ```c
 usage: ./LRU [options]... [file]
@@ -71,7 +71,7 @@ Our assignment consisted of implementing our own
 1. PageTable with a mapping from `page_id` to the frame pointer
 1. 6 differing memory storage schemes/layouts to compare across
 
-![schemes](./assets/schemes.jpg)
+![schemes](./assets/schemes.png)
 
 ### LRU Buffer
 
