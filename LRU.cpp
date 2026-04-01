@@ -1,16 +1,32 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <getopt.h>
+#include <iomanip>
 #include <ios>
 #include <iostream>
 #include <iterator>
+#include <memory>
+#include <string>
+#include <unistd.h>
 #include <vector>
 using namespace std;
 
 constexpr int PAGE_SIZE{4096};
+
+typedef enum scheme_t {
+  SCHEME_1 = 1,
+  SCHEME_2,
+  SCHEME_3,
+  SCHEME_4,
+  SCHEME_5,
+  SCHEME_6,
+} scheme_t;
 
 uint64_t d2(int row, int col, int i, int j) {
   return (row - i) * (row - i) + (col - j) * (col - j);
@@ -188,8 +204,6 @@ protected:
   virtual void load_image(const vector<uint8_t> &raw) = 0;
 
 public:
-  int get_width() const { return width; }
-  int get_height() const { return height; }
   // file interfacing methods
   virtual void save_image(filesystem::path path) const = 0;
   virtual ~PhysicalMemory() = default;
@@ -245,20 +259,18 @@ public:
     // direct write due to how slow memcpy is
     data[addr] = val;
   }
-  void print_stats(const string &str) const {
-    double total_time =
-        lru.mem_access * 100 * 1e-9 + pagetable.page_faults * 10 * 1e-3;
+  virtual void print_stats(const string &str) const {
+    // clang-format off
+    double total_time = static_cast<double>(lru.mem_access) * 100 * 1e-9 + static_cast<double>(pagetable.page_faults * 10 * 1e-3);
     cout << endl;
     cout << "+++ " << str << endl;
-    cout << "    " << "Total number of memory accesses: " << lru.mem_access
-         << endl;
-    cout << "    "
-         << "Total number of page faults:     " << pagetable.page_faults
-         << endl;
+    cout << "    " << "Total number of memory accesses: " << lru.mem_access << endl;
+    cout << "    " << "Total number of page faults:     " << pagetable.page_faults << endl;
     cout << "    " << "Page fault rate (percentage):    "
          << (pagetable.page_faults / static_cast<double>(lru.mem_access)) * 100
          << endl;
-    cout << "    " << "Total memory access time:        " << total_time << endl;
+    cout << "    " << "Total memory access time:        " << setprecision(9) << total_time << endl;
+    // clang-format on
   }
   void parse_header(ifstream &f) {
     string file_type;
@@ -464,21 +476,20 @@ public:
     }
   }
 
-  void print_stats(const string &str) const {
-    double total_time =
-        (lru.mem_access / 3.0) * 100 * 1e-9 + pagetable.page_faults * 10 * 1e-3;
+  void print_stats(const string &str) const override {
+    // clang-format off
+    double total_time = static_cast<double>((lru.mem_access / 3.0)) * 100 * 1e-9 + static_cast<double>(pagetable.page_faults * 10 * 1e-3);
     cout << endl;
     cout << "+++ " << str << endl;
     cout << "    " << "Total number of memory accesses: "
          << static_cast<uint64_t>(lru.mem_access / 3)
          << endl; // divide by 3 because 1 pix = 1 acc
-    cout << "    "
-         << "Total number of page faults:     " << pagetable.page_faults
-         << endl;
+    cout << "    " << "Total number of page faults:     " << pagetable.page_faults << endl;
     cout << "    " << "Page fault rate (percentage):    "
-         << (pagetable.page_faults / static_cast<double>(lru.mem_access)) * 100
+         << (pagetable.page_faults / static_cast<double>(lru.mem_access / 3.0)) * 100
          << endl;
-    cout << "    " << "Total memory access time:        " << total_time << endl;
+    cout << "    " << "Total memory access time:        " << setprecision(9) << total_time << endl;
+    // clang-format on
   }
 };
 
@@ -731,21 +742,22 @@ public:
     }
   }
 
-  void print_stats(const string &str) const {
-    double total_time =
-        (lru.mem_access / 3.0) * 100 * 1e-9 + pagetable.page_faults * 10 * 1e-3;
+  void print_stats(const string &str) const override {
+    // clang-format off
+    double total_time = static_cast<double>((lru.mem_access / 3.0)) * 100 * 1e-9 + static_cast<double>(pagetable.page_faults * 10 * 1e-3);
     cout << endl;
     cout << "+++ " << str << endl;
     cout << "    " << "Total number of memory accesses: "
-         << static_cast<uint64_t>(lru.mem_access / 3)
+         << static_cast<uint64_t>(lru.mem_access / 3.0)
          << endl; // divide by 3 because 1 pix = 1 acc
     cout << "    "
          << "Total number of page faults:     " << pagetable.page_faults
          << endl;
     cout << "    " << "Page fault rate (percentage):    "
-         << (pagetable.page_faults / static_cast<double>(lru.mem_access)) * 100
+         << (pagetable.page_faults / static_cast<double>(lru.mem_access / 3.0)) * 100
          << endl;
-    cout << "    " << "Total memory access time:        " << total_time << endl;
+    cout << "    " << "Total memory access time:        " << setprecision(9) << total_time << endl;
+    // clang-format on
   }
 };
 
@@ -758,17 +770,61 @@ void calc_avg(array<uint64_t, 3> &avg, int counter) {
   avg[2] &= 0x0FF;
 }
 
+void print_help(const char *bin) {
+  // clang-format off
+  fprintf(stderr, "usage: %s [options]... [file]\n", bin);
+  fprintf(stderr, "          -k  gaussian blur radius\n");
+  fprintf(stderr, "          -f   number of frames allowed in LRU buffer\n");
+  fprintf(stderr, "          -s   memory storage scheme to choose:\n");
+  fprintf(stderr, "               1 = Three static arrays\n");
+  fprintf(stderr, "               2 = One static array of chars\n");
+  fprintf(stderr, "               3 = One static array of structs\n");
+  fprintf(stderr, "               4 = Three dynamic arrays\n");
+  fprintf(stderr, "               5 = One dynamic array of char\n");
+  fprintf(stderr, "               6 = One dynamic array of struct\n");
+  fprintf(stderr, "          file the input file to blur in ppm p6 formar\n");
+  // clang-format on
+}
+
 int main(int argc, char **argv) {
+  int radius{5};
+  int no_frames{32};
+  scheme_t scheme{SCHEME_1};
+  string filepath{argv[argc - 1]};
   /* parse args */
-  if (argc != 4) {
-    fprintf(stderr, "usage: %s <blur_radius> <no_frames> <input_ppm_file>\n",
-            argv[0]);
-    exit(1);
+  if (argc < 2) {
+    print_help(argv[0]);
+    exit(-1);
   }
 
-  const int radius{atoi(argv[1])};
-  const int no_frames{atoi(argv[2])};
-  const string filepath{argv[3]};
+  int c;
+  while ((c = getopt(argc, argv, "k:f:s:h")) != -1) {
+    switch (c) {
+    case 'k':
+      radius = atoi(optarg);
+      continue;
+    case 'f':
+      no_frames = atoi(optarg);
+      continue;
+    case 's':
+      scheme = static_cast<scheme_t>(atoi(optarg));
+      continue;
+    case -1:
+      break;
+    case 'h':
+    case '?':
+    default:
+      print_help(argv[0]);
+      exit(-1);
+    }
+  }
+
+  if (optind < argc)
+    filepath = argv[optind];
+  else {
+    fprintf(stderr, "error: missing input file\n");
+    exit(-2);
+  }
 
   cout << "+++ k = " << radius << " f = " << no_frames << endl;
 
@@ -779,17 +835,33 @@ int main(int argc, char **argv) {
   f >> w >> h;
   f >> m;
   f.ignore(1); // skip newline
-  printf("+++ %s filetype: %s | %dx%d (%d)\n", filepath.c_str(),
+  printf("+++ %s filetype: %s | %dx%d (%d)", filepath.c_str(),
          file_type.c_str(), w, h, m);
 
   const vector<uint8_t> raw{istreambuf_iterator<char>(f), {}};
 
-  Scheme1 s_1(no_frames, w, h, m, raw);
-  Scheme2 s_2(no_frames, w, h, m, raw);
-  Scheme3 s_3(no_frames, w, h, m, raw);
-  Scheme4 s_4(no_frames, w, h, m, raw);
-  Scheme5 s_5(no_frames, w, h, m, raw);
-  Scheme6 s_6(no_frames, w, h, m, raw);
+  unique_ptr<PhysicalMemory> worker;
+
+  switch (scheme) {
+  case SCHEME_1:
+    worker = make_unique<Scheme1>(no_frames, w, h, m, raw);
+    break;
+  case SCHEME_2:
+    worker = make_unique<Scheme2>(no_frames, w, h, m, raw);
+    break;
+  case SCHEME_3:
+    worker = make_unique<Scheme3>(no_frames, w, h, m, raw);
+    break;
+  case SCHEME_4:
+    worker = make_unique<Scheme4>(no_frames, w, h, m, raw);
+    break;
+  case SCHEME_5:
+    worker = make_unique<Scheme5>(no_frames, w, h, m, raw);
+    break;
+  case SCHEME_6:
+    worker = make_unique<Scheme6>(no_frames, w, h, m, raw);
+    break;
+  }
 
   for (int i = 0; i < h; i++) {
     for (int j = 0; j < w; j++) {
@@ -798,59 +870,24 @@ int main(int argc, char **argv) {
       int colstart = max(j - radius, 0);
       int colend = min(j + radius, w - 1);
 
-      array<uint64_t, 3> s1_avg{0, 0, 0};
-      array<uint64_t, 3> s2_avg{0, 0, 0};
-      array<uint64_t, 3> s3_avg{0, 0, 0};
-      array<uint64_t, 3> s4_avg{0, 0, 0};
-      array<uint64_t, 3> s5_avg{0, 0, 0};
-      array<uint64_t, 3> s6_avg{0, 0, 0};
+      array<uint64_t, 3> worker_avg{0, 0, 0};
       int counter = 0;
 
       for (int row = rowstart; row <= rowend; row++) {
         for (int col = colstart; col <= colend; col++) {
           if (d2(row, col, i, j) <= radius * radius) {
-            s_1.fetch_pixel(s1_avg, row, col);
-            s_2.fetch_pixel(s2_avg, row, col);
-            s_3.fetch_pixel(s3_avg, row, col);
-            s_4.fetch_pixel(s4_avg, row, col);
-            s_5.fetch_pixel(s5_avg, row, col);
-            s_6.fetch_pixel(s6_avg, row, col);
+            worker->fetch_pixel(worker_avg, row, col);
             counter++;
           }
         }
       }
 
-      calc_avg(s1_avg, counter);
-      calc_avg(s2_avg, counter);
-      calc_avg(s3_avg, counter);
-      calc_avg(s4_avg, counter);
-      calc_avg(s5_avg, counter);
-      calc_avg(s6_avg, counter);
+      calc_avg(worker_avg, counter);
 
-      s_1.write_pixel(s1_avg, i, j);
-      s_2.write_pixel(s2_avg, i, j);
-      s_3.write_pixel(s3_avg, i, j);
-      s_4.write_pixel(s4_avg, i, j);
-      s_5.write_pixel(s5_avg, i, j);
-      s_6.write_pixel(s6_avg, i, j);
+      worker->write_pixel(worker_avg, i, j);
     }
   }
 
-  s_1.save_image("scheme1.ppm");
-  s_1.print_stats("Scheme 1: Three static arrays");
-
-  s_2.save_image("scheme2.ppm");
-  s_2.print_stats("Scheme 2: One static array of char");
-
-  s_3.save_image("scheme3.ppm");
-  s_3.print_stats("Scheme 3: One static array of struct");
-
-  s_4.save_image("scheme4.ppm");
-  s_4.print_stats("Scheme 4: Three dynamic arrays");
-
-  s_5.save_image("scheme5.ppm");
-  s_5.print_stats("Scheme 5: One dynamic array of char");
-
-  s_6.save_image("scheme6.ppm");
-  s_6.print_stats("Scheme 6: One dynamic array of struct");
+  worker->save_image("scheme_" + to_string(scheme) + ".ppm");
+  worker->print_stats("Scheme " + to_string(scheme) + ": ");
 }
