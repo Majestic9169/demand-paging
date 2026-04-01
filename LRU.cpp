@@ -7,7 +7,6 @@
 #include <ios>
 #include <iostream>
 #include <iterator>
-#include <unordered_map>
 #include <vector>
 using namespace std;
 
@@ -26,16 +25,16 @@ typedef struct frame_t {
 
 class PageTable {
 private:
-  unordered_map<int, frame_t *> table;
+  vector<frame_t *> table;
 
 public:
   uint64_t page_faults{0};
 
-  PageTable(int f) { table.reserve(f); }
+  PageTable(int max_pages) : table(max_pages, nullptr) {}
 
   /* return frame on success or null on failure */
   frame_t *find(int page_id) {
-    if (table.count(page_id)) {
+    if (table[page_id] != nullptr) {
       return table[page_id];
     } else {
       page_faults++;
@@ -48,7 +47,7 @@ public:
 
   /* remove entry from table when least recently used frame is evicted from
    * buffer */
-  void remove(frame_t *f) { table.erase(f->page_id); }
+  void remove(frame_t *f) { table[f->page_id] = nullptr; }
 };
 
 class LRUBuffer {
@@ -286,7 +285,8 @@ public:
   }
 
   PhysicalMemory(int f, int w, int h, int m)
-      : lru(f), pagetable(f), width(w), height(h), maxval(m) {};
+      : lru(f), pagetable(w * h * 6 + h * 8 * 6), width(w), height(h),
+        maxval(m) {};
 };
 
 class Scheme1 : public PhysicalMemory {

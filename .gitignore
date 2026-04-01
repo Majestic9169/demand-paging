@@ -2,4 +2,4 @@
 **/*.jpeg
 **/*.jpg
 **/*.out
-**/*.data*
+**/*perf*
