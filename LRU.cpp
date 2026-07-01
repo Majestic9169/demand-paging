@@ -358,6 +358,32 @@ public:
 
   // file interfacing methods
   virtual void save_image(filesystem::path path) const = 0;
+  void save_interleaved(std::filesystem::path path, size_t base,
+                        size_t stride) const {
+    std::ofstream f(path, std::ios::binary);
+    m_image.save_header(f);
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        const size_t off{base + stride * idx(i, j)};
+        f.put(data[off + 0]);
+        f.put(data[off + 1]);
+        f.put(data[off + 2]);
+      }
+    }
+  }
+  void save_planar(std::filesystem::path path, size_t r, size_t g,
+                   size_t b) const {
+    std::ofstream f(path, std::ios::binary);
+    m_image.save_header(f);
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        const size_t pix{idx(i, j)};
+        f.put(data[r + pix]);
+        f.put(data[g + pix]);
+        f.put(data[b + pix]);
+      }
+    }
+  }
 
   // mem accesses
   virtual array<uint64_t, 3> read_addr(int i, int j) = 0;
@@ -444,16 +470,7 @@ public:
   }
 
   void save_image(filesystem::path path) const override {
-    ofstream f(path, ios::binary);
-    m_image.save_header(f);
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
-        size_t pix{idx(i, j)};
-        f.put(data[r_base + pix]);
-        f.put(data[g_base + pix]);
-        f.put(data[b_base + pix]);
-      }
-    }
+    save_planar(path, r_base, g_base, b_base);
   }
 };
 
@@ -497,16 +514,7 @@ public:
   }
 
   void save_image(filesystem::path path) const override {
-    ofstream f(path, ios::binary);
-    m_image.save_header(f);
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
-        size_t pix{idx(i, j)};
-        f.put(data[out_image_base + 3 * pix + 0]);
-        f.put(data[out_image_base + 3 * pix + 1]);
-        f.put(data[out_image_base + 3 * pix + 2]);
-      }
-    }
+    save_interleaved(path, out_image_base, 3);
   }
 };
 
@@ -550,16 +558,7 @@ public:
   }
 
   void save_image(filesystem::path path) const override {
-    ofstream f(path, ios::binary);
-    m_image.save_header(f);
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
-        size_t pix{idx(i, j)};
-        f.put(data[out_image_base + 4 * pix + 0]);
-        f.put(data[out_image_base + 4 * pix + 1]);
-        f.put(data[out_image_base + 4 * pix + 2]);
-      }
-    }
+    save_interleaved(path, out_image_base, 4);
   }
 
   [[nodiscard]] double access_divisor() const noexcept override { return 3.0; }
@@ -644,16 +643,7 @@ public:
   }
 
   void save_image(filesystem::path path) const override {
-    ofstream f(path, ios::binary);
-    m_image.save_header(f);
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
-        size_t pix{idx(i, j)};
-        f.put(data[r_base + pix]);
-        f.put(data[g_base + pix]);
-        f.put(data[b_base + pix]);
-      }
-    }
+    save_planar(path, r_base, g_base, b_base);
   }
 };
 
@@ -719,16 +709,7 @@ public:
   }
 
   void save_image(filesystem::path path) const override {
-    ofstream f(path, ios::binary);
-    m_image.save_header(f);
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
-        size_t pix{idx(i, j)};
-        f.put(data[rgb_base + 3 * pix + 0]);
-        f.put(data[rgb_base + 3 * pix + 1]);
-        f.put(data[rgb_base + 3 * pix + 2]);
-      }
-    }
+    save_interleaved(path, rgb_base, 3);
   }
 };
 
@@ -793,17 +774,7 @@ public:
   }
 
   void save_image(filesystem::path path) const override {
-    ofstream f(path, ios::binary);
-    m_image.save_header(f);
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
-        size_t pix{idx(i, j)};
-        size_t base = rgb_base + pix * 4;
-        f.put(data[base + 0]);
-        f.put(data[base + 1]);
-        f.put(data[base + 2]);
-      }
-    }
+    save_interleaved(path, rgb_base, 4);
   }
 
   [[nodiscard]] double access_divisor() const noexcept override { return 3.0; }
