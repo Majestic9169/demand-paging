@@ -1,4 +1,5 @@
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <getopt.h>
 #include <ios>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -22,13 +24,15 @@ using namespace std;
 #define BRED "\033[1;31m"
 #define COLOR_RESET "\033[0m"
 
-#define LOG_TIME()                                                             \
-  {                                                                            \
-    time_t now = time(NULL);                                                   \
-    char buf[20];                                                              \
-    strftime(buf, sizeof(buf), "%H:%M:%S", localtime(&now));                   \
-    printf("[" BBLU "%s" COLOR_RESET "] ", buf);                               \
-  }
+inline void LOG_TIME() {
+  using clock = std::chrono::steady_clock;
+  static const clock::time_point start{clock::now()};
+
+  const auto elapsed{clock::now() - start};
+  const auto seconds{std::chrono::duration<double>(elapsed).count()};
+
+  printf("[" BBLU "%12.6f" COLOR_RESET "] ", seconds);
+}
 
 #define INFO(fmt, ...)                                                         \
   do {                                                                         \
@@ -37,17 +41,9 @@ using namespace std;
     fflush(stdout);                                                            \
   } while (0)
 
-#define ERROR(fmt, ...)                                                        \
-  do {                                                                         \
-    LOG_TIME();                                                                \
-    printf(BRED "[ERROR]" COLOR_RESET " " fmt "    (%s:%d)\n", ##__VA_ARGS__,  \
-           __FILE__, __LINE__);                                                \
-    fflush(stdout);                                                            \
-  } while (0)
-
 constexpr int PAGE_SIZE{4096};
 constexpr int POINTER_SIZE{8};
-static int MAX_PAGES{0};
+static size_t MAX_PAGES{0};
 
 enum scheme_t {
   SCHEME_1 = 1,
@@ -69,7 +65,7 @@ public:
   }
 
   void print_metadata() const noexcept {
-    INFO("%s filetype: %s | %dx%d (%d)", m_file_name.c_str(),
+    INFO("%s filetype: %s | %lux%lu (%d)", m_file_name.c_str(),
          m_file_type.c_str(), m_width, m_height, m_max_value);
   }
 
@@ -86,8 +82,8 @@ public:
        << m_max_value << "\n";
   }
 
-  [[nodiscard]] int w() const noexcept { return m_width; }
-  [[nodiscard]] int h() const noexcept { return m_height; }
+  [[nodiscard]] size_t w() const noexcept { return m_width; }
+  [[nodiscard]] size_t h() const noexcept { return m_height; }
   [[nodiscard]] const std::vector<uint8_t> &data() const noexcept {
     return m_raw_data;
   }
@@ -95,18 +91,18 @@ public:
 private:
   std::filesystem::path m_file_name;
   std::string m_file_type{"P6"};
-  int m_width{0};
-  int m_height{0};
+  size_t m_width{0};
+  size_t m_height{0};
   int m_max_value{255};
   std::vector<uint8_t> m_raw_data{};
 };
 
-uint64_t d2(int row, int col, int i, int j) {
+[[nodiscard]] inline uint64_t d2(size_t row, size_t col, size_t i, size_t j) {
   return (row - i) * (row - i) + (col - j) * (col - j);
 }
 
 typedef struct frame_t {
-  int page_id;
+  size_t page_id;
   struct frame_t *next;
   struct frame_t *prev;
   array<uint8_t, PAGE_SIZE> data;
@@ -117,7 +113,7 @@ public:
   PageTable(int max_pages) : m_table(max_pages, nullptr) {}
 
   /* return frame on success or null on failure */
-  frame_t *find(int page_id) {
+  frame_t *find(size_t page_id) {
     if (m_table[page_id] != nullptr) {
       return m_table[page_id];
     } else {
@@ -127,7 +123,7 @@ public:
   }
 
   /* insert page entry in table when loaded from physical memory */
-  void insert(int page_id, frame_t *f) { m_table[page_id] = f; }
+  void insert(size_t page_id, frame_t *f) { m_table[page_id] = f; }
 
   /* remove entry from table when least recently used frame is evicted from
    * buffer */
@@ -176,7 +172,7 @@ public:
     return frame;
   }
 
-  [[nodiscard]] frame_t *insert(int page_id, array<uint8_t, PAGE_SIZE> data,
+  [[nodiscard]] frame_t *insert(size_t page_id, array<uint8_t, PAGE_SIZE> data,
                                 std::shared_ptr<PageTable> pt) {
     if (frames_used >= frames_available) {
       frame_t *tmp = pop();
@@ -232,7 +228,7 @@ private:
     return f->data[d];
   }
 
-  [[nodiscard]] frame_t *push(int page_id, array<uint8_t, PAGE_SIZE> data) {
+  [[nodiscard]] frame_t *push(size_t page_id, array<uint8_t, PAGE_SIZE> data) {
     frame_t *tmp{new frame_t};
 
     tmp->data = std::move(data);
@@ -271,18 +267,18 @@ private:
 class PhysicalMemory {
 public:
   PhysicalMemory(int f, const Image &image)
-      : lru(f), m_image(image), pagetable(make_shared<PageTable>(MAX_PAGES)),
-        data(load_image(m_image.data())) {}
+      : m_image(image), lru(f), pagetable(make_shared<PageTable>(MAX_PAGES)),
+        data{} {}
 
   virtual ~PhysicalMemory() = default;
 
-  [[nodiscard]] inline size_t idx(int i, int j) const noexcept {
+  [[nodiscard]] inline size_t idx(size_t i, size_t j) const noexcept {
     return static_cast<size_t>(i) * m_image.w() + j;
   }
 
-  uint8_t fetch_byte(int addr) {
-    int page_id = addr >> 12;
-    int offset = addr & 0x0FFF;
+  uint8_t fetch_byte(size_t addr) {
+    size_t page_id = addr >> 12;
+    size_t offset = addr & 0x0FFF;
 
     frame_t *f = pagetable->find(page_id);
     if (f != nullptr) {
@@ -294,9 +290,9 @@ public:
     }
   }
 
-  uint64_t fetch_pointer(int addr) {
-    int page_id = addr >> 12;
-    int offset = addr & 0x0FFF;
+  uint64_t fetch_pointer(size_t addr) {
+    size_t page_id = addr >> 12;
+    size_t offset = addr & 0x0FFF;
 
     frame_t *f = pagetable->find(page_id);
     if (f == nullptr) {
@@ -313,9 +309,9 @@ public:
     return ptr;
   }
 
-  void write_byte(uint8_t val, int addr) {
-    int page_id = addr >> 12;
-    int offset = addr & 0x0FFF;
+  void write_byte(uint8_t val, size_t addr) {
+    size_t page_id = addr >> 12;
+    size_t offset = addr & 0x0FFF;
 
     frame_t *f = pagetable->find(page_id);
     if (f != nullptr) {
@@ -332,28 +328,28 @@ public:
 
   void print_stats(std::string_view str) const noexcept {
     // clang-format off
-    const double accesses{lru.mem_access() / access_divisor()};
-    const double total_time{ accesses * 100.0 * 1e9 + static_cast<double>(pagetable->page_faults() * 10 * 1e-3)};
-    INFO("+++ %s", str.data());
+    const double accesses{static_cast<double>(lru.mem_access()) / access_divisor()};
+    const double total_time{accesses * 100.0 * 1e-9 + static_cast<double>(pagetable->page_faults()) * 10 * 1e-3};
+    INFO("%s", str.data());
     INFO("Total number of memory accesses: %0.0f", accesses);
     INFO("Total number of page faults:     %lu", pagetable->page_faults());
-    INFO("Page fault rate (percentage):    %0.6f", (pagetable->page_faults() / accesses) * 100);
+    INFO("Page fault rate (percentage):    %0.6f", (static_cast<double>(pagetable->page_faults()) / accesses) * 100);
     INFO("Total memory access time:        %0.9f", total_time);
     // clang-format on
   }
 
-  void fetch_pixel(array<uint64_t, 3> &avg, int row, int col) {
-    array<size_t, 3> pix = read_addr(row, col);
+  void fetch_pixel(array<uint64_t, 3> &avg, size_t row, size_t col) {
+    array<size_t, 3> pix{read_addr(row, col)};
     avg[0] += fetch_byte(pix[0]);
     avg[1] += fetch_byte(pix[1]);
     avg[2] += fetch_byte(pix[2]);
   }
 
-  void write_pixel(array<uint64_t, 3> &avg, int i, int j) {
+  void write_pixel(array<uint64_t, 3> &avg, size_t i, size_t j) {
     array<size_t, 3> write{write_addr(i, j)};
-    write_byte(avg[0], write[0]);
-    write_byte(avg[1], write[1]);
-    write_byte(avg[2], write[2]);
+    write_byte(static_cast<uint8_t>(avg[0]), write[0]);
+    write_byte(static_cast<uint8_t>(avg[1]), write[1]);
+    write_byte(static_cast<uint8_t>(avg[2]), write[2]);
   }
 
   // file interfacing methods
@@ -362,21 +358,23 @@ public:
                         size_t stride) const {
     std::ofstream f(path, std::ios::binary);
     m_image.save_header(f);
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
+    for (size_t i = 0; i < m_image.h(); i++) {
+      for (size_t j = 0; j < m_image.w(); j++) {
         const size_t off{base + stride * idx(i, j)};
         f.put(data[off + 0]);
         f.put(data[off + 1]);
         f.put(data[off + 2]);
       }
     }
+
+    INFO("Image saved to %s", path.c_str());
   }
   void save_planar(std::filesystem::path path, size_t r, size_t g,
                    size_t b) const {
     std::ofstream f(path, std::ios::binary);
     m_image.save_header(f);
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
+    for (size_t i = 0; i < m_image.h(); i++) {
+      for (size_t j = 0; j < m_image.w(); j++) {
         const size_t pix{idx(i, j)};
         f.put(data[r + pix]);
         f.put(data[g + pix]);
@@ -386,8 +384,8 @@ public:
   }
 
   // mem accesses
-  virtual array<uint64_t, 3> read_addr(int i, int j) = 0;
-  virtual array<uint64_t, 3> write_addr(int i, int j) = 0;
+  virtual array<uint64_t, 3> read_addr(size_t i, size_t j) = 0;
+  virtual array<uint64_t, 3> write_addr(size_t i, size_t j) = 0;
 
 protected:
   // ppm header data
@@ -397,18 +395,15 @@ protected:
   std::shared_ptr<PageTable> pagetable;
   // actual file data and helpful pointers
   vector<uint8_t> data;
-  size_t in_image_base;
+  size_t in_image_base{0};
   size_t out_image_base;
   size_t total_size;
-  [[nodiscard]] virtual std::vector<uint8_t>
-  load_image(const vector<uint8_t> &raw) {
-    return std::vector<uint8_t>(MAX_PAGES, 0); // tmp stub, should never be used
-  }
+  virtual void load_image(const vector<uint8_t> &raw) = 0;
   [[nodiscard]] virtual double access_divisor() const noexcept { return 1.0; }
 
 private:
   // interfacing tlb with phys mem
-  array<uint8_t, PAGE_SIZE> load_page(int page_id) {
+  array<uint8_t, PAGE_SIZE> load_page(size_t page_id) {
     array<uint8_t, PAGE_SIZE> frame;
     memcpy(frame.data(), data.data() + page_id * PAGE_SIZE,
            min((size_t)PAGE_SIZE, total_size - (page_id * PAGE_SIZE)));
@@ -428,10 +423,12 @@ private:
   uint64_t r_base, g_base, b_base;
 
 public:
-  Scheme1(int f, const Image &image) : PhysicalMemory(f, image) {}
+  Scheme1(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
+    INFO("Loaded image into scheme layout");
+  }
 
-  [[nodiscard]] std::vector<uint8_t>
-  load_image(const vector<uint8_t> &raw) override {
+  void load_image(const vector<uint8_t> &raw) override {
     const auto channel_size{m_image.w() * m_image.h()};
 
     in_image_base = 0;
@@ -445,26 +442,24 @@ public:
     g_base = in_image_base + 4 * channel_size;
     b_base = in_image_base + 5 * channel_size;
 
-    std::vector<uint8_t> tmp_data(total_size);
+    data.assign(total_size, 0);
 
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
+    for (size_t i = 0; i < m_image.h(); i++) {
+      for (size_t j = 0; j < m_image.w(); j++) {
         size_t pix{idx(i, j)};
-        tmp_data[R_base + pix] = raw[pix * 3 + 0];
-        tmp_data[G_base + pix] = raw[pix * 3 + 1];
-        tmp_data[B_base + pix] = raw[pix * 3 + 2];
+        data[R_base + pix] = raw[pix * 3 + 0];
+        data[G_base + pix] = raw[pix * 3 + 1];
+        data[B_base + pix] = raw[pix * 3 + 2];
       }
     }
-
-    return tmp_data;
   }
 
-  array<uint64_t, 3> read_addr(int i, int j) override {
+  array<uint64_t, 3> read_addr(size_t i, size_t j) override {
     size_t idx = i * m_image.w() + j;
     return {R_base + idx, G_base + idx, B_base + idx};
   }
 
-  array<uint64_t, 3> write_addr(int i, int j) override {
+  array<uint64_t, 3> write_addr(size_t i, size_t j) override {
     size_t idx = i * m_image.w() + j;
     return {r_base + idx, g_base + idx, b_base + idx};
   }
@@ -476,10 +471,12 @@ public:
 
 class Scheme2 : public PhysicalMemory {
 public:
-  Scheme2(int f, const Image &image) : PhysicalMemory(f, image) {}
+  Scheme2(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
+    INFO("Loaded image into scheme layout");
+  }
 
-  [[nodiscard]] std::vector<uint8_t>
-  load_image(const vector<uint8_t> &raw) override {
+  void load_image(const vector<uint8_t> &raw) override {
 
     const auto channel_size = m_image.w() * m_image.h();
 
@@ -487,27 +484,25 @@ public:
     out_image_base = 3 * channel_size;
     total_size = 6 * channel_size;
 
-    std::vector<uint8_t> tmp_data(total_size);
+    data.assign(total_size, 0);
 
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
+    for (size_t i = 0; i < m_image.h(); i++) {
+      for (size_t j = 0; j < m_image.w(); j++) {
         size_t pix{idx(i, j)};
-        tmp_data[in_image_base + 3 * pix + 0] = raw[pix * 3 + 0];
-        tmp_data[in_image_base + 3 * pix + 1] = raw[pix * 3 + 1];
-        tmp_data[in_image_base + 3 * pix + 2] = raw[pix * 3 + 2];
+        data[in_image_base + 3 * pix + 0] = raw[pix * 3 + 0];
+        data[in_image_base + 3 * pix + 1] = raw[pix * 3 + 1];
+        data[in_image_base + 3 * pix + 2] = raw[pix * 3 + 2];
       }
     }
-
-    return tmp_data;
   }
 
-  array<uint64_t, 3> read_addr(int i, int j) override {
+  array<uint64_t, 3> read_addr(size_t i, size_t j) override {
     size_t idx = i * m_image.w() + j;
     return {in_image_base + 3 * idx, in_image_base + 3 * idx + 1,
             in_image_base + 3 * idx + 2};
   }
 
-  array<uint64_t, 3> write_addr(int i, int j) override {
+  array<uint64_t, 3> write_addr(size_t i, size_t j) override {
     size_t idx = i * m_image.w() + j;
     return {out_image_base + 3 * idx, out_image_base + 3 * idx + 1,
             out_image_base + 3 * idx + 2};
@@ -520,38 +515,38 @@ public:
 
 class Scheme3 : public PhysicalMemory {
 public:
-  Scheme3(int f, const Image &image) : PhysicalMemory(f, image) {}
+  Scheme3(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
+    INFO("Loaded image into scheme layout");
+  }
 
-  [[nodiscard]] std::vector<uint8_t>
-  load_image(const vector<uint8_t> &raw) override {
+  void load_image(const vector<uint8_t> &raw) override {
     const auto channel_size = m_image.w() * m_image.h();
 
     in_image_base = 0;
     out_image_base = 4 * channel_size;
     total_size = 8 * channel_size;
 
-    std::vector<uint8_t> tmp_data(total_size);
+    data.assign(total_size, 0);
 
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
+    for (size_t i = 0; i < m_image.h(); i++) {
+      for (size_t j = 0; j < m_image.w(); j++) {
         size_t pix{idx(i, j)};
-        tmp_data[in_image_base + 4 * pix + 0] = raw[pix * 3 + 0];
-        tmp_data[in_image_base + 4 * pix + 1] = raw[pix * 3 + 1];
-        tmp_data[in_image_base + 4 * pix + 2] = raw[pix * 3 + 2];
-        tmp_data[in_image_base + 4 * pix + 3] = 0; // padding byte
+        data[in_image_base + 4 * pix + 0] = raw[pix * 3 + 0];
+        data[in_image_base + 4 * pix + 1] = raw[pix * 3 + 1];
+        data[in_image_base + 4 * pix + 2] = raw[pix * 3 + 2];
+        data[in_image_base + 4 * pix + 3] = 0; // padding byte
       }
     }
-
-    return tmp_data;
   }
 
-  array<uint64_t, 3> read_addr(int i, int j) override {
-    size_t idx = i * m_image.w() + j;
+  array<uint64_t, 3> read_addr(size_t i, size_t j) override {
+    size_t idx{i * m_image.w() + j};
     return {in_image_base + 4 * idx, in_image_base + 4 * idx + 1,
             in_image_base + 4 * idx + 2};
   }
 
-  array<uint64_t, 3> write_addr(int i, int j) override {
+  array<uint64_t, 3> write_addr(size_t i, size_t j) override {
     size_t idx = i * m_image.w() + j;
     return {out_image_base + 4 * idx, out_image_base + 4 * idx + 1,
             out_image_base + 4 * idx + 2};
@@ -572,10 +567,12 @@ private:
   size_t r_base, g_base, b_base;
 
 public:
-  Scheme4(int f, const Image &image) : PhysicalMemory(f, image) {}
+  Scheme4(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
+    INFO("Loaded image into scheme layout");
+  }
 
-  [[nodiscard]] std::vector<uint8_t>
-  load_image(const vector<uint8_t> &raw) override {
+  void load_image(const vector<uint8_t> &raw) override {
     const auto channel_size = m_image.w() * m_image.h();
     const auto index_size = m_image.h() * POINTER_SIZE;
 
@@ -599,14 +596,14 @@ public:
 
     total_size = b_base + channel_size;
 
-    std::vector<uint8_t> tmp_data(total_size);
+    data.assign(total_size, 0);
 
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
+    for (size_t i = 0; i < m_image.h(); i++) {
+      for (size_t j = 0; j < m_image.w(); j++) {
         size_t pix{idx(i, j)};
-        tmp_data[R_base + pix] = raw[pix * 3 + 0];
-        tmp_data[G_base + pix] = raw[pix * 3 + 1];
-        tmp_data[B_base + pix] = raw[pix * 3 + 2];
+        data[R_base + pix] = raw[pix * 3 + 0];
+        data[G_base + pix] = raw[pix * 3 + 1];
+        data[B_base + pix] = raw[pix * 3 + 2];
       }
       uint64_t R_row_addr = R_base + i * m_image.w();
       uint64_t G_row_addr = G_base + i * m_image.w();
@@ -615,18 +612,16 @@ public:
       uint64_t g_row_addr = g_base + i * m_image.w();
       uint64_t b_row_addr = b_base + i * m_image.w();
 
-      memcpy(&tmp_data[RP_base + i * 8], &R_row_addr, 8);
-      memcpy(&tmp_data[GP_base + i * 8], &G_row_addr, 8);
-      memcpy(&tmp_data[BP_base + i * 8], &B_row_addr, 8);
-      memcpy(&tmp_data[rp_base + i * 8], &r_row_addr, 8);
-      memcpy(&tmp_data[gp_base + i * 8], &g_row_addr, 8);
-      memcpy(&tmp_data[bp_base + i * 8], &b_row_addr, 8);
+      memcpy(&data[RP_base + i * 8], &R_row_addr, 8);
+      memcpy(&data[GP_base + i * 8], &G_row_addr, 8);
+      memcpy(&data[BP_base + i * 8], &B_row_addr, 8);
+      memcpy(&data[rp_base + i * 8], &r_row_addr, 8);
+      memcpy(&data[gp_base + i * 8], &g_row_addr, 8);
+      memcpy(&data[bp_base + i * 8], &b_row_addr, 8);
     }
-
-    return tmp_data;
   }
 
-  array<uint64_t, 3> read_addr(int i, int j) override {
+  array<uint64_t, 3> read_addr(size_t i, size_t j) override {
     uint64_t R_row{fetch_pointer(RP_base + i * 8)};
     uint64_t G_row{fetch_pointer(GP_base + i * 8)};
     uint64_t B_row{fetch_pointer(BP_base + i * 8)};
@@ -635,7 +630,7 @@ public:
     return {R_row + j, G_row + j, B_row + j};
   }
 
-  array<uint64_t, 3> write_addr(int i, int j) override {
+  array<uint64_t, 3> write_addr(size_t i, size_t j) override {
     uint64_t r_row{fetch_pointer(rp_base + i * 8)};
     uint64_t g_row{fetch_pointer(gp_base + i * 8)};
     uint64_t b_row{fetch_pointer(bp_base + i * 8)};
@@ -655,10 +650,12 @@ private:
   size_t rgb_base;
 
 public:
-  Scheme5(int f, const Image &image) : PhysicalMemory(f, image) {}
+  Scheme5(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
+    INFO("Loaded image into scheme layout");
+  }
 
-  [[nodiscard]] std::vector<uint8_t>
-  load_image(const vector<uint8_t> &raw) override {
+  void load_image(const vector<uint8_t> &raw) override {
     const auto channel_size{m_image.w() * m_image.h() * 3};
     const auto index_size{m_image.h() * POINTER_SIZE};
 
@@ -670,27 +667,25 @@ public:
     rgb_base = rgbp_base + index_size;
     total_size = rgb_base + channel_size;
 
-    std::vector<uint8_t> tmp_data(total_size);
+    data.assign(total_size, 0);
 
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
+    for (size_t i = 0; i < m_image.h(); i++) {
+      for (size_t j = 0; j < m_image.w(); j++) {
         size_t pix{idx(i, j)};
-        tmp_data[RGB_base + 3 * pix + 0] = raw[pix * 3 + 0];
-        tmp_data[RGB_base + 3 * pix + 1] = raw[pix * 3 + 1];
-        tmp_data[RGB_base + 3 * pix + 2] = raw[pix * 3 + 2];
+        data[RGB_base + 3 * pix + 0] = raw[pix * 3 + 0];
+        data[RGB_base + 3 * pix + 1] = raw[pix * 3 + 1];
+        data[RGB_base + 3 * pix + 2] = raw[pix * 3 + 2];
       }
 
       uint64_t RGB_row_addr = RGB_base + i * m_image.w() * 3;
       uint64_t rgb_row_addr = rgb_base + i * m_image.w() * 3;
 
-      memcpy(&tmp_data[RGBP_base + i * 8], &RGB_row_addr, 8);
-      memcpy(&tmp_data[rgbp_base + i * 8], &rgb_row_addr, 8);
+      memcpy(&data[RGBP_base + i * 8], &RGB_row_addr, 8);
+      memcpy(&data[rgbp_base + i * 8], &rgb_row_addr, 8);
     }
-
-    return tmp_data;
   }
 
-  array<uint64_t, 3> read_addr(int i, int j) override {
+  array<uint64_t, 3> read_addr(size_t i, size_t j) override {
     // one pointer fetch per byte???
     // very expensive and not required but it matches the required value
     uint64_t RGB_row_1{fetch_pointer(RGBP_base + i * 8)};
@@ -700,7 +695,7 @@ public:
             RGB_row_3 + 3 * j + 2};
   }
 
-  array<uint64_t, 3> write_addr(int i, int j) override {
+  array<uint64_t, 3> write_addr(size_t i, size_t j) override {
     uint64_t rgb_row_1{fetch_pointer(rgbp_base + i * 8)};
     uint64_t rgb_row_2{fetch_pointer(rgbp_base + i * 8)};
     uint64_t rgb_row_3{fetch_pointer(rgbp_base + i * 8)};
@@ -721,10 +716,12 @@ private:
   size_t rgb_base;
 
 public:
-  Scheme6(int f, const Image &image) : PhysicalMemory(f, image) {}
+  Scheme6(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
+    INFO("Loaded image into scheme layout");
+  }
 
-  [[nodiscard]] std::vector<uint8_t>
-  load_image(const vector<uint8_t> &raw) override {
+  void load_image(const vector<uint8_t> &raw) override {
     const auto index_size{m_image.h() * POINTER_SIZE};
     const auto channel_size{m_image.w() * m_image.h() * 4};
 
@@ -735,42 +732,40 @@ public:
     rgb_base = rgbp_base + index_size;
     total_size = rgb_base + channel_size;
 
-    std::vector<uint8_t> tmp_data(total_size);
+    data.assign(total_size, 0);
 
-    for (int i = 0; i < m_image.h(); i++) {
-      for (int j = 0; j < m_image.w(); j++) {
+    for (size_t i = 0; i < m_image.h(); i++) {
+      for (size_t j = 0; j < m_image.w(); j++) {
         size_t pix{idx(i, j)};
         size_t base = RGB_base + pix * 4;
-        tmp_data[base + 0] = raw[pix * 3 + 0];
-        tmp_data[base + 1] = raw[pix * 3 + 1];
-        tmp_data[base + 2] = raw[pix * 3 + 2];
-        tmp_data[base + 3] = 0;
+        data[base + 0] = raw[pix * 3 + 0];
+        data[base + 1] = raw[pix * 3 + 1];
+        data[base + 2] = raw[pix * 3 + 2];
+        data[base + 3] = 0;
       }
       uint64_t RGB_row_addr = RGB_base + i * m_image.w() * 4;
       uint64_t rgb_row_addr = rgb_base + i * m_image.w() * 4;
-      memcpy(&tmp_data[RGBP_base + i * 8], &RGB_row_addr, 8);
-      memcpy(&tmp_data[rgbp_base + i * 8], &rgb_row_addr, 8);
+      memcpy(&data[RGBP_base + i * 8], &RGB_row_addr, 8);
+      memcpy(&data[rgbp_base + i * 8], &rgb_row_addr, 8);
     }
-
-    return tmp_data;
   }
 
-  array<uint64_t, 3> read_addr(int i, int j) override {
-    uint64_t row = fetch_pointer(RGBP_base + i * 8);
+  array<uint64_t, 3> read_addr(size_t i, size_t j) override {
     uint64_t row1 = fetch_pointer(RGBP_base + i * 8);
     uint64_t row2 = fetch_pointer(RGBP_base + i * 8);
+    uint64_t row3 = fetch_pointer(RGBP_base + i * 8);
     size_t struct_base = j * 4;
-    return {row + struct_base + 0, row1 + struct_base + 1,
-            row2 + struct_base + 2};
+    return {row1 + struct_base + 0, row2 + struct_base + 1,
+            row3 + struct_base + 2};
   }
 
-  array<uint64_t, 3> write_addr(int i, int j) override {
-    uint64_t row = fetch_pointer(rgbp_base + i * 8);
+  array<uint64_t, 3> write_addr(size_t i, size_t j) override {
     uint64_t row1 = fetch_pointer(rgbp_base + i * 8);
     uint64_t row2 = fetch_pointer(rgbp_base + i * 8);
+    uint64_t row3 = fetch_pointer(rgbp_base + i * 8);
     size_t struct_base = j * 4;
-    return {row + struct_base + 0, row1 + struct_base + 1,
-            row2 + struct_base + 2};
+    return {row1 + struct_base + 0, row2 + struct_base + 1,
+            row3 + struct_base + 2};
   }
 
   void save_image(filesystem::path path) const override {
@@ -827,7 +822,7 @@ SchemeFactory(scheme_t scheme, int no_frames, const Image &image) {
 
 int main(int argc, char **argv) {
   int no_frames{32};
-  int radius{5};
+  size_t radius{5};
   scheme_t scheme{SCHEME_1};
   std::string_view filepath{argv[argc - 1]};
   /* parse args */
@@ -871,18 +866,18 @@ int main(int argc, char **argv) {
   MAX_PAGES = image.w() * image.h() * 6 + image.h() * 8 * 6;
   unique_ptr<PhysicalMemory> worker{SchemeFactory(scheme, no_frames, image)};
 
-  for (int i = 0; i < image.h(); i++) {
-    for (int j = 0; j < image.w(); j++) {
-      int rowstart = max(i - radius, 0);
-      int rowend = min(i + radius, image.h() - 1);
-      int colstart = max(j - radius, 0);
-      int colend = min(j + radius, image.w() - 1);
+  for (size_t i = 0; i < image.h(); i++) {
+    for (size_t j = 0; j < image.w(); j++) {
+      size_t rowstart = radius > i ? 0LU : i - radius;
+      size_t rowend = min(i + radius, image.h() - 1);
+      size_t colstart = radius > j ? 0LU : j - radius;
+      size_t colend = min(j + radius, image.w() - 1);
 
       array<uint64_t, 3> worker_avg{0, 0, 0};
       int counter = 0;
 
-      for (int row = rowstart; row <= rowend; row++) {
-        for (int col = colstart; col <= colend; col++) {
+      for (size_t row = rowstart; row <= rowend; row++) {
+        for (size_t col = colstart; col <= colend; col++) {
           if (d2(row, col, i, j) <= radius * radius) {
             worker->fetch_pixel(worker_avg, row, col);
             counter++;
@@ -896,6 +891,6 @@ int main(int argc, char **argv) {
     }
   }
 
-  worker->save_image("scheme_" + to_string(scheme) + ".ppm");
   worker->print_stats("Scheme " + to_string(scheme) + ": ");
+  worker->save_image("scheme_" + to_string(scheme) + ".ppm");
 }
