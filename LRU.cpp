@@ -10,23 +10,95 @@
 #include <iomanip>
 #include <ios>
 #include <iostream>
-#include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <vector>
 using namespace std;
 
+#define BBLU "\033[1;34m"
+#define REDHB "\033[0;101m"
+#define BRED "\033[1;31m"
+#define COLOR_RESET "\033[0m"
+
+#define LOG_TIME()                                                             \
+  {                                                                            \
+    time_t now = time(NULL);                                                   \
+    char buf[20];                                                              \
+    strftime(buf, sizeof(buf), "%H:%M:%S", localtime(&now));                   \
+    printf("[" BBLU "%s" COLOR_RESET "] ", buf);                               \
+  }
+
+#define INFO(fmt, ...)                                                         \
+  do {                                                                         \
+    LOG_TIME();                                                                \
+    printf(fmt "\n", ##__VA_ARGS__);                                           \
+    fflush(stdout);                                                            \
+  } while (0)
+
+#define ERROR(fmt, ...)                                                        \
+  do {                                                                         \
+    LOG_TIME();                                                                \
+    printf(BRED "[ERROR]" COLOR_RESET " " fmt "    (%s:%d)\n", ##__VA_ARGS__,  \
+           __FILE__, __LINE__);                                                \
+    fflush(stdout);                                                            \
+  } while (0)
+
 constexpr int PAGE_SIZE{4096};
 
-typedef enum scheme_t {
+enum scheme_t {
   SCHEME_1 = 1,
   SCHEME_2,
   SCHEME_3,
   SCHEME_4,
   SCHEME_5,
   SCHEME_6,
-} scheme_t;
+};
+
+class Image {
+private:
+  std::filesystem::path m_file_name;
+  std::string m_file_type{"P6"};
+  int m_width{0};
+  int m_height{0};
+  int m_max_value{255};
+  std::vector<uint8_t> m_raw_data{};
+
+public:
+  void print_metadata() const noexcept {
+    INFO("%s filetype: %s | %dx%d (%d)", m_file_name.c_str(),
+         m_file_type.c_str(), m_width, m_height, m_max_value);
+  }
+
+  void parse_header(std::ifstream &f) {
+    f >> m_file_type;
+    f >> m_width >> m_height;
+    f >> m_max_value;
+    f.ignore(1); // skip newline
+  }
+
+  void save_header(std::ofstream &of) const {
+    of << m_file_type << "\n"
+       << m_width << " " << m_height << "\n"
+       << m_max_value << "\n";
+  }
+
+  explicit Image(std::filesystem::path file_name) : m_file_name(file_name) {
+    std::ifstream f{m_file_name, std::ios::binary};
+    parse_header(f);
+    print_metadata();
+    m_raw_data.assign(std::istreambuf_iterator<char>(f), {});
+    INFO("image file converted to raw vector");
+  }
+
+  [[nodiscard]] int w() const noexcept { return m_width; }
+  [[nodiscard]] int h() const noexcept { return m_height; }
+  [[nodiscard]] const std::vector<uint8_t> &data() const noexcept {
+    return m_raw_data;
+  }
+};
 
 uint64_t d2(int row, int col, int i, int j) {
   return (row - i) * (row - i) + (col - j) * (col - j);
@@ -89,7 +161,7 @@ private:
     head = frame;
   }
 
-  uint8_t read(frame_t *f, size_t d) const { return f->data[d]; }
+  const uint8_t read(frame_t *f, size_t d) const { return f->data[d]; }
 
   frame_t *push(int page_id, array<uint8_t, PAGE_SIZE> data) {
     frame_t *tmp{new frame_t};
@@ -203,13 +275,11 @@ private:
   }
 
 protected:
+  // ppm header data
+  const Image &m_image;
   // internal structures
   LRUBuffer lru;
   PageTable pagetable;
-  // ppm header data
-  int width;
-  int height;
-  int maxval;
   // actual file data and helpful pointer
   vector<uint8_t> data;
   size_t in_image_base;
@@ -225,7 +295,7 @@ public:
   // mem accesses
   virtual array<uint64_t, 3> read_addr(int i, int j) = 0;
   virtual array<uint64_t, 3> write_addr(int i, int j) = 0;
-  uint8_t fetch_byte(size_t addr) {
+  uint8_t fetch_byte(int addr) {
     int page_id = addr >> 12;
     int offset = addr & 0x0FFF;
 
@@ -238,7 +308,7 @@ public:
       return lru.fetch(f, offset);
     }
   }
-  uint64_t fetch_pointer(size_t addr) {
+  uint64_t fetch_pointer(int addr) {
     int page_id = addr >> 12;
     int offset = addr & 0x0FFF;
 
@@ -249,7 +319,6 @@ public:
     }
 
     lru.fetch(f, offset);
-
     uint64_t ptr = 0;
     for (int b = 0; b < 8; b++) {
       ptr |= static_cast<uint64_t>(f->data[offset + b]) << (b * 8);
@@ -257,7 +326,7 @@ public:
 
     return ptr;
   }
-  void write_byte(uint8_t val, size_t addr) {
+  void write_byte(uint8_t val, int addr) {
     int page_id = addr >> 12;
     int offset = addr & 0x0FFF;
 
@@ -286,15 +355,6 @@ public:
     cout << "    " << "Total memory access time:        " << setprecision(9) << total_time << endl;
     // clang-format on
   }
-  void parse_header(ifstream &f) {
-    string file_type;
-    f >> file_type;
-    f >> width >> height;
-    f >> maxval;
-    f.ignore(1); // skip newline
-    // printf("+++ filetype: %s | %dx%d (%d)\n", file_type.c_str(), width,
-    // height, maxval);
-  }
 
   void fetch_pixel(array<uint64_t, 3> &avg, int row, int col) {
     array<size_t, 3> pix = read_addr(row, col);
@@ -310,9 +370,9 @@ public:
     write_byte(avg[2], write[2]);
   }
 
-  PhysicalMemory(int f, int w, int h, int m)
-      : lru(f), pagetable(w * h * 6 + h * 8 * 6), width(w), height(h),
-        maxval(m) {};
+  PhysicalMemory(int f, const Image &image)
+      : lru(f), m_image(image),
+        pagetable(m_image.w() * m_image.h() * 6 + m_image.h() * 8 * 6) {}
 };
 
 class Scheme1 : public PhysicalMemory {
@@ -322,14 +382,13 @@ private:
   uint64_t r_base, g_base, b_base;
 
 public:
-  Scheme1(int f, int w, int h, int m, const vector<uint8_t> &raw)
-      : PhysicalMemory(f, w, h, m) {
-    load_image(raw);
+  Scheme1(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
   }
 
   void load_image(const vector<uint8_t> &raw) override {
 
-    channel_size = width * height;
+    channel_size = m_image.w() * m_image.h();
 
     in_image_base = 0;
     out_image_base = 3 * channel_size;
@@ -344,9 +403,9 @@ public:
 
     data.resize(total_size);
 
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         data[R_base + pix] = raw[pix * 3 + 0];
         data[G_base + pix] = raw[pix * 3 + 1];
         data[B_base + pix] = raw[pix * 3 + 2];
@@ -355,21 +414,21 @@ public:
   }
 
   array<uint64_t, 3> read_addr(int i, int j) override {
-    size_t idx = i * width + j;
+    size_t idx = i * m_image.w() + j;
     return {R_base + idx, G_base + idx, B_base + idx};
   }
 
   array<uint64_t, 3> write_addr(int i, int j) override {
-    size_t idx = i * width + j;
+    size_t idx = i * m_image.w() + j;
     return {r_base + idx, g_base + idx, b_base + idx};
   }
 
   void save_image(filesystem::path path) const override {
     ofstream f(path, ios::binary);
-    f << "P6\n" << width << " " << height << "\n" << maxval << "\n";
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    m_image.save_header(f);
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         f.put(data[r_base + pix]);
         f.put(data[g_base + pix]);
         f.put(data[b_base + pix]);
@@ -383,24 +442,23 @@ private:
   size_t channel_size;
 
 public:
-  Scheme2(int f, int w, int h, int m, const vector<uint8_t> &raw)
-      : PhysicalMemory(f, w, h, m) {
-    load_image(raw);
+  Scheme2(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
   }
 
   void load_image(const vector<uint8_t> &raw) override {
 
-    channel_size = width * height;
+    channel_size = m_image.w() * m_image.h();
 
     in_image_base = 0;
     out_image_base = 3 * channel_size;
     total_size = 6 * channel_size;
 
-    data.resize(6 * width * height);
+    data.resize(6 * m_image.w() * m_image.h());
 
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         data[in_image_base + 3 * pix + 0] = raw[pix * 3 + 0];
         data[in_image_base + 3 * pix + 1] = raw[pix * 3 + 1];
         data[in_image_base + 3 * pix + 2] = raw[pix * 3 + 2];
@@ -409,23 +467,23 @@ public:
   }
 
   array<uint64_t, 3> read_addr(int i, int j) override {
-    size_t idx = i * width + j;
+    size_t idx = i * m_image.w() + j;
     return {in_image_base + 3 * idx, in_image_base + 3 * idx + 1,
             in_image_base + 3 * idx + 2};
   }
 
   array<uint64_t, 3> write_addr(int i, int j) override {
-    size_t idx = i * width + j;
+    size_t idx = i * m_image.w() + j;
     return {out_image_base + 3 * idx, out_image_base + 3 * idx + 1,
             out_image_base + 3 * idx + 2};
   }
 
   void save_image(filesystem::path path) const override {
     ofstream f(path, ios::binary);
-    f << "P6\n" << width << " " << height << "\n" << maxval << "\n";
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    m_image.save_header(f);
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         f.put(data[out_image_base + 3 * pix + 0]);
         f.put(data[out_image_base + 3 * pix + 1]);
         f.put(data[out_image_base + 3 * pix + 2]);
@@ -439,14 +497,12 @@ private:
   size_t channel_size;
 
 public:
-  Scheme3(int f, int w, int h, int m, const vector<uint8_t> &raw)
-      : PhysicalMemory(f, w, h, m) {
-    load_image(raw);
+  Scheme3(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
   }
 
   void load_image(const vector<uint8_t> &raw) override {
-
-    channel_size = width * height;
+    channel_size = m_image.w() * m_image.h();
 
     in_image_base = 0;
     out_image_base = 4 * channel_size;
@@ -454,9 +510,9 @@ public:
 
     data.resize(total_size);
 
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         data[in_image_base + 4 * pix + 0] = raw[pix * 3 + 0];
         data[in_image_base + 4 * pix + 1] = raw[pix * 3 + 1];
         data[in_image_base + 4 * pix + 2] = raw[pix * 3 + 2];
@@ -466,23 +522,23 @@ public:
   }
 
   array<uint64_t, 3> read_addr(int i, int j) override {
-    size_t idx = i * width + j;
+    size_t idx = i * m_image.w() + j;
     return {in_image_base + 4 * idx, in_image_base + 4 * idx + 1,
             in_image_base + 4 * idx + 2};
   }
 
   array<uint64_t, 3> write_addr(int i, int j) override {
-    size_t idx = i * width + j;
+    size_t idx = i * m_image.w() + j;
     return {out_image_base + 4 * idx, out_image_base + 4 * idx + 1,
             out_image_base + 4 * idx + 2};
   }
 
   void save_image(filesystem::path path) const override {
     ofstream f(path, ios::binary);
-    f << "P6\n" << width << " " << height << "\n" << maxval << "\n";
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    m_image.save_header(f);
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         f.put(data[out_image_base + 4 * pix + 0]);
         f.put(data[out_image_base + 4 * pix + 1]);
         f.put(data[out_image_base + 4 * pix + 2]);
@@ -517,15 +573,14 @@ private:
   size_t r_base, g_base, b_base;
 
 public:
-  Scheme4(int f, int w, int h, int m, const vector<uint8_t> &raw)
-      : PhysicalMemory(f, w, h, m) {
-    load_image(raw);
+  Scheme4(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
   }
 
   void load_image(const vector<uint8_t> &raw) override {
 
-    channel_size = width * height;
-    index_size = height * 8; // size of pointer = 8
+    channel_size = m_image.w() * m_image.h();
+    index_size = m_image.h() * 8; // size of pointer = 8
 
     in_image_base = 0;
 
@@ -549,19 +604,19 @@ public:
 
     data.resize(total_size);
 
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         data[R_base + pix] = raw[pix * 3 + 0];
         data[G_base + pix] = raw[pix * 3 + 1];
         data[B_base + pix] = raw[pix * 3 + 2];
       }
-      uint64_t R_row_addr = R_base + i * width;
-      uint64_t G_row_addr = G_base + i * width;
-      uint64_t B_row_addr = B_base + i * width;
-      uint64_t r_row_addr = r_base + i * width;
-      uint64_t g_row_addr = g_base + i * width;
-      uint64_t b_row_addr = b_base + i * width;
+      uint64_t R_row_addr = R_base + i * m_image.w();
+      uint64_t G_row_addr = G_base + i * m_image.w();
+      uint64_t B_row_addr = B_base + i * m_image.w();
+      uint64_t r_row_addr = r_base + i * m_image.w();
+      uint64_t g_row_addr = g_base + i * m_image.w();
+      uint64_t b_row_addr = b_base + i * m_image.w();
 
       memcpy(&data[RP_base + i * 8], &R_row_addr, 8);
       memcpy(&data[GP_base + i * 8], &G_row_addr, 8);
@@ -590,10 +645,10 @@ public:
 
   void save_image(filesystem::path path) const override {
     ofstream f(path, ios::binary);
-    f << "P6\n" << width << " " << height << "\n" << maxval << "\n";
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    m_image.save_header(f);
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         f.put(data[r_base + pix]);
         f.put(data[g_base + pix]);
         f.put(data[b_base + pix]);
@@ -612,15 +667,14 @@ private:
   size_t rgb_base;
 
 public:
-  Scheme5(int f, int w, int h, int m, const vector<uint8_t> &raw)
-      : PhysicalMemory(f, w, h, m) {
-    load_image(raw);
+  Scheme5(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
   }
 
   void load_image(const vector<uint8_t> &raw) override {
 
-    channel_size = width * height * 3;
-    index_size = height * 8; // size of pointer = 8
+    channel_size = m_image.w() * m_image.h() * 3;
+    index_size = m_image.h() * 8; // size of pointer = 8
 
     in_image_base = 0;
     RGBP_base = 0;
@@ -632,16 +686,16 @@ public:
 
     data.resize(total_size);
 
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         data[RGB_base + 3 * pix + 0] = raw[pix * 3 + 0];
         data[RGB_base + 3 * pix + 1] = raw[pix * 3 + 1];
         data[RGB_base + 3 * pix + 2] = raw[pix * 3 + 2];
       }
 
-      uint64_t RGB_row_addr = RGB_base + i * width * 3;
-      uint64_t rgb_row_addr = rgb_base + i * width * 3;
+      uint64_t RGB_row_addr = RGB_base + i * m_image.w() * 3;
+      uint64_t rgb_row_addr = rgb_base + i * m_image.w() * 3;
 
       memcpy(&data[RGBP_base + i * 8], &RGB_row_addr, 8);
       memcpy(&data[rgbp_base + i * 8], &rgb_row_addr, 8);
@@ -668,10 +722,10 @@ public:
 
   void save_image(filesystem::path path) const override {
     ofstream f(path, ios::binary);
-    f << "P6\n" << width << " " << height << "\n" << maxval << "\n";
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    m_image.save_header(f);
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         f.put(data[rgb_base + 3 * pix + 0]);
         f.put(data[rgb_base + 3 * pix + 1]);
         f.put(data[rgb_base + 3 * pix + 2]);
@@ -690,14 +744,13 @@ private:
   size_t rgb_base;
 
 public:
-  Scheme6(int f, int w, int h, int m, const vector<uint8_t> &raw)
-      : PhysicalMemory(f, w, h, m) {
-    load_image(raw);
+  Scheme6(int f, const Image &image) : PhysicalMemory(f, image) {
+    load_image(m_image.data());
   }
 
   void load_image(const vector<uint8_t> &raw) override {
-    index_size = height * 8;
-    channel_size = width * height * 4;
+    index_size = m_image.h() * 8;
+    channel_size = m_image.w() * m_image.h() * 4;
 
     RGBP_base = 0;
     RGB_base = RGBP_base + index_size;
@@ -708,17 +761,17 @@ public:
 
     data.resize(total_size, 0);
 
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         size_t base = RGB_base + pix * 4;
         data[base + 0] = raw[pix * 3 + 0];
         data[base + 1] = raw[pix * 3 + 1];
         data[base + 2] = raw[pix * 3 + 2];
         data[base + 3] = 0;
       }
-      uint64_t RGB_row_addr = RGB_base + i * width * 4;
-      uint64_t rgb_row_addr = rgb_base + i * width * 4;
+      uint64_t RGB_row_addr = RGB_base + i * m_image.w() * 4;
+      uint64_t rgb_row_addr = rgb_base + i * m_image.w() * 4;
       memcpy(&data[RGBP_base + i * 8], &RGB_row_addr, 8);
       memcpy(&data[rgbp_base + i * 8], &rgb_row_addr, 8);
     }
@@ -744,10 +797,10 @@ public:
 
   void save_image(filesystem::path path) const override {
     ofstream f(path, ios::binary);
-    f << "P6\n" << width << " " << height << "\n" << maxval << "\n";
-    for (int i = 0; i < height; i++) {
-      for (int j = 0; j < width; j++) {
-        size_t pix = i * width + j;
+    m_image.save_header(f);
+    for (int i = 0; i < m_image.h(); i++) {
+      for (int j = 0; j < m_image.w(); j++) {
+        size_t pix = i * m_image.w() + j;
         size_t base = rgb_base + pix * 4;
         f.put(data[base + 0]);
         f.put(data[base + 1]);
@@ -800,11 +853,31 @@ void print_help(const char *bin) {
   // clang-format on
 }
 
+[[nodiscard]] std::unique_ptr<PhysicalMemory>
+SchemeFactory(scheme_t scheme, int no_frames, const Image &image) {
+
+  switch (scheme) {
+  case SCHEME_1:
+    return make_unique<Scheme1>(no_frames, image);
+  case SCHEME_2:
+    return make_unique<Scheme2>(no_frames, image);
+  case SCHEME_3:
+    return make_unique<Scheme3>(no_frames, image);
+  case SCHEME_4:
+    return make_unique<Scheme4>(no_frames, image);
+  case SCHEME_5:
+    return make_unique<Scheme5>(no_frames, image);
+  case SCHEME_6:
+    return make_unique<Scheme6>(no_frames, image);
+  }
+  throw std::invalid_argument("SchemeFactory: unknown scheme_t value");
+}
+
 int main(int argc, char **argv) {
-  int radius{5};
   int no_frames{32};
+  int radius{5};
   scheme_t scheme{SCHEME_1};
-  string filepath{argv[argc - 1]};
+  std::string_view filepath{argv[argc - 1]};
   /* parse args */
   if (argc < 2) {
     print_help(argv[0]);
@@ -842,47 +915,15 @@ int main(int argc, char **argv) {
 
   cout << "+++ k = " << radius << " f = " << no_frames << endl;
 
-  string file_type;
-  int w, h, m;
-  ifstream f{filepath, ios::binary};
-  f >> file_type;
-  f >> w >> h;
-  f >> m;
-  f.ignore(1); // skip newline
-  printf("+++ %s filetype: %s | %dx%d (%d)", filepath.c_str(),
-         file_type.c_str(), w, h, m);
+  Image image{filepath};
+  unique_ptr<PhysicalMemory> worker{SchemeFactory(scheme, no_frames, image)};
 
-  const vector<uint8_t> raw{istreambuf_iterator<char>(f), {}};
-
-  unique_ptr<PhysicalMemory> worker;
-
-  switch (scheme) {
-  case SCHEME_1:
-    worker = make_unique<Scheme1>(no_frames, w, h, m, raw);
-    break;
-  case SCHEME_2:
-    worker = make_unique<Scheme2>(no_frames, w, h, m, raw);
-    break;
-  case SCHEME_3:
-    worker = make_unique<Scheme3>(no_frames, w, h, m, raw);
-    break;
-  case SCHEME_4:
-    worker = make_unique<Scheme4>(no_frames, w, h, m, raw);
-    break;
-  case SCHEME_5:
-    worker = make_unique<Scheme5>(no_frames, w, h, m, raw);
-    break;
-  case SCHEME_6:
-    worker = make_unique<Scheme6>(no_frames, w, h, m, raw);
-    break;
-  }
-
-  for (int i = 0; i < h; i++) {
-    for (int j = 0; j < w; j++) {
+  for (int i = 0; i < image.h(); i++) {
+    for (int j = 0; j < image.w(); j++) {
       int rowstart = max(i - radius, 0);
-      int rowend = min(i + radius, h - 1);
+      int rowend = min(i + radius, image.h() - 1);
       int colstart = max(j - radius, 0);
-      int colend = min(j + radius, w - 1);
+      int colend = min(j + radius, image.w() - 1);
 
       array<uint64_t, 3> worker_avg{0, 0, 0};
       int counter = 0;
