@@ -7,7 +7,6 @@
 #include <filesystem>
 #include <fstream>
 #include <getopt.h>
-#include <iomanip>
 #include <ios>
 #include <iostream>
 #include <memory>
@@ -47,6 +46,8 @@ using namespace std;
   } while (0)
 
 constexpr int PAGE_SIZE{4096};
+constexpr int POINTER_SIZE{8};
+static int MAX_PAGES{0};
 
 enum scheme_t {
   SCHEME_1 = 1,
@@ -58,15 +59,15 @@ enum scheme_t {
 };
 
 class Image {
-private:
-  std::filesystem::path m_file_name;
-  std::string m_file_type{"P6"};
-  int m_width{0};
-  int m_height{0};
-  int m_max_value{255};
-  std::vector<uint8_t> m_raw_data{};
-
 public:
+  explicit Image(std::filesystem::path file_name) : m_file_name(file_name) {
+    std::ifstream f{m_file_name, std::ios::binary};
+    parse_header(f);
+    print_metadata();
+    m_raw_data.assign(std::istreambuf_iterator<char>(f), {});
+    INFO("image file converted to raw vector");
+  }
+
   void print_metadata() const noexcept {
     INFO("%s filetype: %s | %dx%d (%d)", m_file_name.c_str(),
          m_file_type.c_str(), m_width, m_height, m_max_value);
@@ -85,19 +86,19 @@ public:
        << m_max_value << "\n";
   }
 
-  explicit Image(std::filesystem::path file_name) : m_file_name(file_name) {
-    std::ifstream f{m_file_name, std::ios::binary};
-    parse_header(f);
-    print_metadata();
-    m_raw_data.assign(std::istreambuf_iterator<char>(f), {});
-    INFO("image file converted to raw vector");
-  }
-
   [[nodiscard]] int w() const noexcept { return m_width; }
   [[nodiscard]] int h() const noexcept { return m_height; }
   [[nodiscard]] const std::vector<uint8_t> &data() const noexcept {
     return m_raw_data;
   }
+
+private:
+  std::filesystem::path m_file_name;
+  std::string m_file_type{"P6"};
+  int m_width{0};
+  int m_height{0};
+  int m_max_value{255};
+  std::vector<uint8_t> m_raw_data{};
 };
 
 uint64_t d2(int row, int col, int i, int j) {
@@ -112,41 +113,107 @@ typedef struct frame_t {
 } frame_t;
 
 class PageTable {
-private:
-  vector<frame_t *> table;
-
 public:
-  uint64_t page_faults{0};
-
-  PageTable(int max_pages) : table(max_pages, nullptr) {}
+  PageTable(int max_pages) : m_table(max_pages, nullptr) {}
 
   /* return frame on success or null on failure */
   frame_t *find(int page_id) {
-    if (table[page_id] != nullptr) {
-      return table[page_id];
+    if (m_table[page_id] != nullptr) {
+      return m_table[page_id];
     } else {
-      page_faults++;
+      m_page_faults++;
       return nullptr;
     }
   }
 
   /* insert page entry in table when loaded from physical memory */
-  void insert(int page_id, frame_t *f) { table[page_id] = f; }
+  void insert(int page_id, frame_t *f) { m_table[page_id] = f; }
 
   /* remove entry from table when least recently used frame is evicted from
    * buffer */
-  void remove(frame_t *f) { table[f->page_id] = nullptr; }
+  void remove(frame_t *f) { m_table[f->page_id] = nullptr; }
+
+  [[nodiscard]] const uint64_t &page_faults() const noexcept {
+    return m_page_faults;
+  }
+
+private:
+  vector<frame_t *> m_table;
+  uint64_t m_page_faults{0};
 };
 
 class LRUBuffer {
-private:
-  LRUBuffer(const LRUBuffer &) = delete;
-  LRUBuffer &operator=(const LRUBuffer &) = delete;
+public:
+  LRUBuffer(const int f) : frames_available(f) {}
 
+  ~LRUBuffer() {
+    frame_t *curr{head};
+    while (curr != nullptr) {
+      frame_t *next = curr->next;
+      delete curr;
+      curr = next;
+    }
+    head = nullptr;
+    tail = nullptr;
+  }
+
+  uint8_t fetch(frame_t *frame, size_t offset) {
+    m_mem_access++;
+    if (frame != head) {
+      promote(frame);
+    }
+    return read(frame, offset);
+  }
+
+  frame_t *write(uint8_t val, frame_t *frame, size_t offset) {
+    m_mem_access++;
+
+    if (frame != head) {
+      promote(frame);
+    }
+
+    frame->data[offset] = val;
+    return frame;
+  }
+
+  [[nodiscard]] frame_t *insert(int page_id, array<uint8_t, PAGE_SIZE> data,
+                                std::shared_ptr<PageTable> pt) {
+    if (frames_used >= frames_available) {
+      frame_t *tmp = pop();
+      pt->remove(tmp);
+      delete tmp;
+    }
+    return push(page_id, data);
+  }
+
+  void print() const noexcept {
+    frame_t *curr{head};
+    INFO("printing LRU Buffer");
+    cout << hex;
+    while (curr != nullptr) {
+      for (const auto &e : curr->data) {
+        printf("%3d ", e);
+      }
+      cout << "-> ";
+      curr = curr->next;
+    }
+    cout << dec << endl;
+  }
+
+  [[nodiscard]] const uint64_t &mem_access() const noexcept {
+    return m_mem_access;
+  }
+
+private:
+  uint64_t m_mem_access{0};
   frame_t *head{nullptr};
   frame_t *tail{nullptr};
   uint64_t frames_used{0};
   const uint64_t frames_available;
+
+  LRUBuffer(const LRUBuffer &) = delete;
+  LRUBuffer(LRUBuffer &&) = delete;
+  LRUBuffer &operator=(LRUBuffer) = delete;
 
   void promote(frame_t *frame) {
     frame->prev->next = frame->next;
@@ -161,9 +228,11 @@ private:
     head = frame;
   }
 
-  const uint8_t read(frame_t *f, size_t d) const { return f->data[d]; }
+  [[nodiscard]] const uint8_t &read(frame_t *f, size_t d) const {
+    return f->data[d];
+  }
 
-  frame_t *push(int page_id, array<uint8_t, PAGE_SIZE> data) {
+  [[nodiscard]] frame_t *push(int page_id, array<uint8_t, PAGE_SIZE> data) {
     frame_t *tmp{new frame_t};
 
     tmp->data = std::move(data);
@@ -184,7 +253,7 @@ private:
     return head;
   }
 
-  frame_t *pop() {
+  [[nodiscard]] frame_t *pop() {
     frame_t *tmp{tail};
 
     if (tail->prev) {
@@ -197,125 +266,42 @@ private:
     frames_used--;
     return tmp;
   }
-
-public:
-  uint64_t mem_access{0};
-
-  LRUBuffer(const int f) : frames_available(f) {}
-
-  uint8_t fetch(frame_t *frame, size_t offset) {
-    mem_access++;
-
-    if (frame != head) {
-      promote(frame);
-    }
-
-    return read(frame, offset);
-  }
-
-  frame_t *write(uint8_t val, frame_t *frame, size_t offset) {
-    mem_access++;
-
-    if (frame != head) {
-      promote(frame);
-    }
-
-    frame->data[offset] = val;
-    return frame;
-  }
-
-  frame_t *insert(int page_id, array<uint8_t, PAGE_SIZE> data, PageTable *pt) {
-    if (frames_used >= frames_available) {
-      frame_t *tmp = pop();
-      pt->remove(tmp);
-      delete tmp;
-    }
-    return push(page_id, data);
-  }
-
-  void print() const {
-    frame_t *curr{head};
-    cout << hex;
-    while (curr != nullptr) {
-      for (const auto &e : curr->data) {
-        printf("%3d ", e);
-      }
-      cout << "-> ";
-      curr = curr->next;
-    }
-    cout << dec << endl;
-  }
-
-  ~LRUBuffer() {
-    frame_t *curr = head;
-    while (curr != nullptr) {
-      frame_t *next = curr->next;
-      delete curr;
-      curr = next;
-    }
-    head = nullptr;
-    tail = nullptr;
-  }
 };
 
 class PhysicalMemory {
-private:
-  // interfacing tlb with phys mem
-  array<uint8_t, PAGE_SIZE> load_page(int page_id) {
-    array<uint8_t, PAGE_SIZE> frame;
-    memcpy(frame.data(), data.data() + page_id * PAGE_SIZE,
-           min((size_t)PAGE_SIZE, total_size - (page_id * PAGE_SIZE)));
-    return frame;
-  }
-  void write_page(frame_t *frame) {
-    size_t off = frame->page_id * PAGE_SIZE;
-    size_t len = min((size_t)PAGE_SIZE, total_size - off);
-
-    memcpy(data.data() + off, frame->data.data(), len);
-  }
-
-protected:
-  // ppm header data
-  const Image &m_image;
-  // internal structures
-  LRUBuffer lru;
-  PageTable pagetable;
-  // actual file data and helpful pointer
-  vector<uint8_t> data;
-  size_t in_image_base;
-  size_t out_image_base;
-  size_t total_size;
-  virtual void load_image(const vector<uint8_t> &raw) = 0;
-
 public:
-  // file interfacing methods
-  virtual void save_image(filesystem::path path) const = 0;
+  PhysicalMemory(int f, const Image &image)
+      : lru(f), m_image(image), pagetable(make_shared<PageTable>(MAX_PAGES)),
+        data(load_image(m_image.data())) {}
+
   virtual ~PhysicalMemory() = default;
 
-  // mem accesses
-  virtual array<uint64_t, 3> read_addr(int i, int j) = 0;
-  virtual array<uint64_t, 3> write_addr(int i, int j) = 0;
+  [[nodiscard]] inline size_t idx(int i, int j) const noexcept {
+    return static_cast<size_t>(i) * m_image.w() + j;
+  }
+
   uint8_t fetch_byte(int addr) {
     int page_id = addr >> 12;
     int offset = addr & 0x0FFF;
 
-    frame_t *f = pagetable.find(page_id);
+    frame_t *f = pagetable->find(page_id);
     if (f != nullptr) {
       return lru.fetch(f, offset);
     } else {
-      f = lru.insert(page_id, load_page(page_id), &pagetable);
-      pagetable.insert(page_id, f);
+      f = lru.insert(page_id, load_page(page_id), pagetable);
+      pagetable->insert(page_id, f);
       return lru.fetch(f, offset);
     }
   }
+
   uint64_t fetch_pointer(int addr) {
     int page_id = addr >> 12;
     int offset = addr & 0x0FFF;
 
-    frame_t *f = pagetable.find(page_id);
+    frame_t *f = pagetable->find(page_id);
     if (f == nullptr) {
-      f = lru.insert(page_id, load_page(page_id), &pagetable);
-      pagetable.insert(page_id, f);
+      f = lru.insert(page_id, load_page(page_id), pagetable);
+      pagetable->insert(page_id, f);
     }
 
     lru.fetch(f, offset);
@@ -326,33 +312,33 @@ public:
 
     return ptr;
   }
+
   void write_byte(uint8_t val, int addr) {
     int page_id = addr >> 12;
     int offset = addr & 0x0FFF;
 
-    frame_t *f = pagetable.find(page_id);
+    frame_t *f = pagetable->find(page_id);
     if (f != nullptr) {
       lru.write(val, f, offset);
     } else {
-      f = lru.insert(page_id, load_page(page_id), &pagetable);
-      pagetable.insert(page_id, f);
+      f = lru.insert(page_id, load_page(page_id), pagetable);
+      pagetable->insert(page_id, f);
       lru.write(val, f, offset);
     }
 
     // direct write due to how slow memcpy is
     data[addr] = val;
   }
-  virtual void print_stats(const string &str) const {
+
+  void print_stats(std::string_view str) const noexcept {
     // clang-format off
-    double total_time = static_cast<double>(lru.mem_access) * 100 * 1e-9 + static_cast<double>(pagetable.page_faults * 10 * 1e-3);
-    cout << endl;
-    cout << "+++ " << str << endl;
-    cout << "    " << "Total number of memory accesses: " << lru.mem_access << endl;
-    cout << "    " << "Total number of page faults:     " << pagetable.page_faults << endl;
-    cout << "    " << "Page fault rate (percentage):    "
-         << (pagetable.page_faults / static_cast<double>(lru.mem_access)) * 100
-         << endl;
-    cout << "    " << "Total memory access time:        " << setprecision(9) << total_time << endl;
+    const double accesses{lru.mem_access() / access_divisor()};
+    const double total_time{ accesses * 100.0 * 1e9 + static_cast<double>(pagetable->page_faults() * 10 * 1e-3)};
+    INFO("+++ %s", str.data());
+    INFO("Total number of memory accesses: %0.0f", accesses);
+    INFO("Total number of page faults:     %lu", pagetable->page_faults());
+    INFO("Page fault rate (percentage):    %0.6f", (pagetable->page_faults() / accesses) * 100);
+    INFO("Total memory access time:        %0.9f", total_time);
     // clang-format on
   }
 
@@ -370,25 +356,57 @@ public:
     write_byte(avg[2], write[2]);
   }
 
-  PhysicalMemory(int f, const Image &image)
-      : lru(f), m_image(image),
-        pagetable(m_image.w() * m_image.h() * 6 + m_image.h() * 8 * 6) {}
+  // file interfacing methods
+  virtual void save_image(filesystem::path path) const = 0;
+
+  // mem accesses
+  virtual array<uint64_t, 3> read_addr(int i, int j) = 0;
+  virtual array<uint64_t, 3> write_addr(int i, int j) = 0;
+
+protected:
+  // ppm header data
+  const Image &m_image;
+  // internal structures
+  LRUBuffer lru;
+  std::shared_ptr<PageTable> pagetable;
+  // actual file data and helpful pointers
+  vector<uint8_t> data;
+  size_t in_image_base;
+  size_t out_image_base;
+  size_t total_size;
+  [[nodiscard]] virtual std::vector<uint8_t>
+  load_image(const vector<uint8_t> &raw) {
+    return std::vector<uint8_t>(MAX_PAGES, 0); // tmp stub, should never be used
+  }
+  [[nodiscard]] virtual double access_divisor() const noexcept { return 1.0; }
+
+private:
+  // interfacing tlb with phys mem
+  array<uint8_t, PAGE_SIZE> load_page(int page_id) {
+    array<uint8_t, PAGE_SIZE> frame;
+    memcpy(frame.data(), data.data() + page_id * PAGE_SIZE,
+           min((size_t)PAGE_SIZE, total_size - (page_id * PAGE_SIZE)));
+    return frame;
+  }
+  void write_page(frame_t *frame) {
+    size_t off = frame->page_id * PAGE_SIZE;
+    size_t len = min((size_t)PAGE_SIZE, total_size - off);
+
+    memcpy(data.data() + off, frame->data.data(), len);
+  }
 };
 
 class Scheme1 : public PhysicalMemory {
 private:
-  size_t channel_size;
   uint64_t R_base, G_base, B_base;
   uint64_t r_base, g_base, b_base;
 
 public:
-  Scheme1(int f, const Image &image) : PhysicalMemory(f, image) {
-    load_image(m_image.data());
-  }
+  Scheme1(int f, const Image &image) : PhysicalMemory(f, image) {}
 
-  void load_image(const vector<uint8_t> &raw) override {
-
-    channel_size = m_image.w() * m_image.h();
+  [[nodiscard]] std::vector<uint8_t>
+  load_image(const vector<uint8_t> &raw) override {
+    const auto channel_size{m_image.w() * m_image.h()};
 
     in_image_base = 0;
     out_image_base = 3 * channel_size;
@@ -401,16 +419,18 @@ public:
     g_base = in_image_base + 4 * channel_size;
     b_base = in_image_base + 5 * channel_size;
 
-    data.resize(total_size);
+    std::vector<uint8_t> tmp_data(total_size);
 
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
-        data[R_base + pix] = raw[pix * 3 + 0];
-        data[G_base + pix] = raw[pix * 3 + 1];
-        data[B_base + pix] = raw[pix * 3 + 2];
+        size_t pix{idx(i, j)};
+        tmp_data[R_base + pix] = raw[pix * 3 + 0];
+        tmp_data[G_base + pix] = raw[pix * 3 + 1];
+        tmp_data[B_base + pix] = raw[pix * 3 + 2];
       }
     }
+
+    return tmp_data;
   }
 
   array<uint64_t, 3> read_addr(int i, int j) override {
@@ -428,7 +448,7 @@ public:
     m_image.save_header(f);
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
+        size_t pix{idx(i, j)};
         f.put(data[r_base + pix]);
         f.put(data[g_base + pix]);
         f.put(data[b_base + pix]);
@@ -438,32 +458,30 @@ public:
 };
 
 class Scheme2 : public PhysicalMemory {
-private:
-  size_t channel_size;
-
 public:
-  Scheme2(int f, const Image &image) : PhysicalMemory(f, image) {
-    load_image(m_image.data());
-  }
+  Scheme2(int f, const Image &image) : PhysicalMemory(f, image) {}
 
-  void load_image(const vector<uint8_t> &raw) override {
+  [[nodiscard]] std::vector<uint8_t>
+  load_image(const vector<uint8_t> &raw) override {
 
-    channel_size = m_image.w() * m_image.h();
+    const auto channel_size = m_image.w() * m_image.h();
 
     in_image_base = 0;
     out_image_base = 3 * channel_size;
     total_size = 6 * channel_size;
 
-    data.resize(6 * m_image.w() * m_image.h());
+    std::vector<uint8_t> tmp_data(total_size);
 
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
-        data[in_image_base + 3 * pix + 0] = raw[pix * 3 + 0];
-        data[in_image_base + 3 * pix + 1] = raw[pix * 3 + 1];
-        data[in_image_base + 3 * pix + 2] = raw[pix * 3 + 2];
+        size_t pix{idx(i, j)};
+        tmp_data[in_image_base + 3 * pix + 0] = raw[pix * 3 + 0];
+        tmp_data[in_image_base + 3 * pix + 1] = raw[pix * 3 + 1];
+        tmp_data[in_image_base + 3 * pix + 2] = raw[pix * 3 + 2];
       }
     }
+
+    return tmp_data;
   }
 
   array<uint64_t, 3> read_addr(int i, int j) override {
@@ -483,7 +501,7 @@ public:
     m_image.save_header(f);
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
+        size_t pix{idx(i, j)};
         f.put(data[out_image_base + 3 * pix + 0]);
         f.put(data[out_image_base + 3 * pix + 1]);
         f.put(data[out_image_base + 3 * pix + 2]);
@@ -493,32 +511,30 @@ public:
 };
 
 class Scheme3 : public PhysicalMemory {
-private:
-  size_t channel_size;
-
 public:
-  Scheme3(int f, const Image &image) : PhysicalMemory(f, image) {
-    load_image(m_image.data());
-  }
+  Scheme3(int f, const Image &image) : PhysicalMemory(f, image) {}
 
-  void load_image(const vector<uint8_t> &raw) override {
-    channel_size = m_image.w() * m_image.h();
+  [[nodiscard]] std::vector<uint8_t>
+  load_image(const vector<uint8_t> &raw) override {
+    const auto channel_size = m_image.w() * m_image.h();
 
     in_image_base = 0;
     out_image_base = 4 * channel_size;
     total_size = 8 * channel_size;
 
-    data.resize(total_size);
+    std::vector<uint8_t> tmp_data(total_size);
 
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
-        data[in_image_base + 4 * pix + 0] = raw[pix * 3 + 0];
-        data[in_image_base + 4 * pix + 1] = raw[pix * 3 + 1];
-        data[in_image_base + 4 * pix + 2] = raw[pix * 3 + 2];
-        data[in_image_base + 4 * pix + 3] = 0; // padding byte
+        size_t pix{idx(i, j)};
+        tmp_data[in_image_base + 4 * pix + 0] = raw[pix * 3 + 0];
+        tmp_data[in_image_base + 4 * pix + 1] = raw[pix * 3 + 1];
+        tmp_data[in_image_base + 4 * pix + 2] = raw[pix * 3 + 2];
+        tmp_data[in_image_base + 4 * pix + 3] = 0; // padding byte
       }
     }
+
+    return tmp_data;
   }
 
   array<uint64_t, 3> read_addr(int i, int j) override {
@@ -538,7 +554,7 @@ public:
     m_image.save_header(f);
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
+        size_t pix{idx(i, j)};
         f.put(data[out_image_base + 4 * pix + 0]);
         f.put(data[out_image_base + 4 * pix + 1]);
         f.put(data[out_image_base + 4 * pix + 2]);
@@ -546,41 +562,23 @@ public:
     }
   }
 
-  void print_stats(const string &str) const override {
-    // clang-format off
-    double total_time = static_cast<double>((lru.mem_access / 3.0)) * 100 * 1e-9 + static_cast<double>(pagetable.page_faults * 10 * 1e-3);
-    cout << endl;
-    cout << "+++ " << str << endl;
-    cout << "    " << "Total number of memory accesses: "
-         << static_cast<uint64_t>(lru.mem_access / 3)
-         << endl; // divide by 3 because 1 pix = 1 acc
-    cout << "    " << "Total number of page faults:     " << pagetable.page_faults << endl;
-    cout << "    " << "Page fault rate (percentage):    "
-         << (pagetable.page_faults / static_cast<double>(lru.mem_access / 3.0)) * 100
-         << endl;
-    cout << "    " << "Total memory access time:        " << setprecision(9) << total_time << endl;
-    // clang-format on
-  }
+  [[nodiscard]] double access_divisor() const noexcept override { return 3.0; }
 };
 
 class Scheme4 : public PhysicalMemory {
 private:
-  size_t channel_size;
-  size_t index_size;
   size_t RP_base, GP_base, BP_base;
   size_t rp_base, gp_base, bp_base;
   size_t R_base, G_base, B_base;
   size_t r_base, g_base, b_base;
 
 public:
-  Scheme4(int f, const Image &image) : PhysicalMemory(f, image) {
-    load_image(m_image.data());
-  }
+  Scheme4(int f, const Image &image) : PhysicalMemory(f, image) {}
 
-  void load_image(const vector<uint8_t> &raw) override {
-
-    channel_size = m_image.w() * m_image.h();
-    index_size = m_image.h() * 8; // size of pointer = 8
+  [[nodiscard]] std::vector<uint8_t>
+  load_image(const vector<uint8_t> &raw) override {
+    const auto channel_size = m_image.w() * m_image.h();
+    const auto index_size = m_image.h() * POINTER_SIZE;
 
     in_image_base = 0;
 
@@ -602,14 +600,14 @@ public:
 
     total_size = b_base + channel_size;
 
-    data.resize(total_size);
+    std::vector<uint8_t> tmp_data(total_size);
 
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
-        data[R_base + pix] = raw[pix * 3 + 0];
-        data[G_base + pix] = raw[pix * 3 + 1];
-        data[B_base + pix] = raw[pix * 3 + 2];
+        size_t pix{idx(i, j)};
+        tmp_data[R_base + pix] = raw[pix * 3 + 0];
+        tmp_data[G_base + pix] = raw[pix * 3 + 1];
+        tmp_data[B_base + pix] = raw[pix * 3 + 2];
       }
       uint64_t R_row_addr = R_base + i * m_image.w();
       uint64_t G_row_addr = G_base + i * m_image.w();
@@ -618,13 +616,15 @@ public:
       uint64_t g_row_addr = g_base + i * m_image.w();
       uint64_t b_row_addr = b_base + i * m_image.w();
 
-      memcpy(&data[RP_base + i * 8], &R_row_addr, 8);
-      memcpy(&data[GP_base + i * 8], &G_row_addr, 8);
-      memcpy(&data[BP_base + i * 8], &B_row_addr, 8);
-      memcpy(&data[rp_base + i * 8], &r_row_addr, 8);
-      memcpy(&data[gp_base + i * 8], &g_row_addr, 8);
-      memcpy(&data[bp_base + i * 8], &b_row_addr, 8);
+      memcpy(&tmp_data[RP_base + i * 8], &R_row_addr, 8);
+      memcpy(&tmp_data[GP_base + i * 8], &G_row_addr, 8);
+      memcpy(&tmp_data[BP_base + i * 8], &B_row_addr, 8);
+      memcpy(&tmp_data[rp_base + i * 8], &r_row_addr, 8);
+      memcpy(&tmp_data[gp_base + i * 8], &g_row_addr, 8);
+      memcpy(&tmp_data[bp_base + i * 8], &b_row_addr, 8);
     }
+
+    return tmp_data;
   }
 
   array<uint64_t, 3> read_addr(int i, int j) override {
@@ -648,7 +648,7 @@ public:
     m_image.save_header(f);
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
+        size_t pix{idx(i, j)};
         f.put(data[r_base + pix]);
         f.put(data[g_base + pix]);
         f.put(data[b_base + pix]);
@@ -659,22 +659,18 @@ public:
 
 class Scheme5 : public PhysicalMemory {
 private:
-  size_t channel_size;
-  size_t index_size;
   size_t RGBP_base;
   size_t RGB_base;
   size_t rgbp_base;
   size_t rgb_base;
 
 public:
-  Scheme5(int f, const Image &image) : PhysicalMemory(f, image) {
-    load_image(m_image.data());
-  }
+  Scheme5(int f, const Image &image) : PhysicalMemory(f, image) {}
 
-  void load_image(const vector<uint8_t> &raw) override {
-
-    channel_size = m_image.w() * m_image.h() * 3;
-    index_size = m_image.h() * 8; // size of pointer = 8
+  [[nodiscard]] std::vector<uint8_t>
+  load_image(const vector<uint8_t> &raw) override {
+    const auto channel_size{m_image.w() * m_image.h() * 3};
+    const auto index_size{m_image.h() * POINTER_SIZE};
 
     in_image_base = 0;
     RGBP_base = 0;
@@ -684,22 +680,24 @@ public:
     rgb_base = rgbp_base + index_size;
     total_size = rgb_base + channel_size;
 
-    data.resize(total_size);
+    std::vector<uint8_t> tmp_data(total_size);
 
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
-        data[RGB_base + 3 * pix + 0] = raw[pix * 3 + 0];
-        data[RGB_base + 3 * pix + 1] = raw[pix * 3 + 1];
-        data[RGB_base + 3 * pix + 2] = raw[pix * 3 + 2];
+        size_t pix{idx(i, j)};
+        tmp_data[RGB_base + 3 * pix + 0] = raw[pix * 3 + 0];
+        tmp_data[RGB_base + 3 * pix + 1] = raw[pix * 3 + 1];
+        tmp_data[RGB_base + 3 * pix + 2] = raw[pix * 3 + 2];
       }
 
       uint64_t RGB_row_addr = RGB_base + i * m_image.w() * 3;
       uint64_t rgb_row_addr = rgb_base + i * m_image.w() * 3;
 
-      memcpy(&data[RGBP_base + i * 8], &RGB_row_addr, 8);
-      memcpy(&data[rgbp_base + i * 8], &rgb_row_addr, 8);
+      memcpy(&tmp_data[RGBP_base + i * 8], &RGB_row_addr, 8);
+      memcpy(&tmp_data[rgbp_base + i * 8], &rgb_row_addr, 8);
     }
+
+    return tmp_data;
   }
 
   array<uint64_t, 3> read_addr(int i, int j) override {
@@ -725,7 +723,7 @@ public:
     m_image.save_header(f);
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
+        size_t pix{idx(i, j)};
         f.put(data[rgb_base + 3 * pix + 0]);
         f.put(data[rgb_base + 3 * pix + 1]);
         f.put(data[rgb_base + 3 * pix + 2]);
@@ -736,21 +734,18 @@ public:
 
 class Scheme6 : public PhysicalMemory {
 private:
-  size_t channel_size;
-  size_t index_size;
   size_t RGBP_base;
   size_t RGB_base;
   size_t rgbp_base;
   size_t rgb_base;
 
 public:
-  Scheme6(int f, const Image &image) : PhysicalMemory(f, image) {
-    load_image(m_image.data());
-  }
+  Scheme6(int f, const Image &image) : PhysicalMemory(f, image) {}
 
-  void load_image(const vector<uint8_t> &raw) override {
-    index_size = m_image.h() * 8;
-    channel_size = m_image.w() * m_image.h() * 4;
+  [[nodiscard]] std::vector<uint8_t>
+  load_image(const vector<uint8_t> &raw) override {
+    const auto index_size{m_image.h() * POINTER_SIZE};
+    const auto channel_size{m_image.w() * m_image.h() * 4};
 
     RGBP_base = 0;
     RGB_base = RGBP_base + index_size;
@@ -759,22 +754,24 @@ public:
     rgb_base = rgbp_base + index_size;
     total_size = rgb_base + channel_size;
 
-    data.resize(total_size, 0);
+    std::vector<uint8_t> tmp_data(total_size);
 
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
+        size_t pix{idx(i, j)};
         size_t base = RGB_base + pix * 4;
-        data[base + 0] = raw[pix * 3 + 0];
-        data[base + 1] = raw[pix * 3 + 1];
-        data[base + 2] = raw[pix * 3 + 2];
-        data[base + 3] = 0;
+        tmp_data[base + 0] = raw[pix * 3 + 0];
+        tmp_data[base + 1] = raw[pix * 3 + 1];
+        tmp_data[base + 2] = raw[pix * 3 + 2];
+        tmp_data[base + 3] = 0;
       }
       uint64_t RGB_row_addr = RGB_base + i * m_image.w() * 4;
       uint64_t rgb_row_addr = rgb_base + i * m_image.w() * 4;
-      memcpy(&data[RGBP_base + i * 8], &RGB_row_addr, 8);
-      memcpy(&data[rgbp_base + i * 8], &rgb_row_addr, 8);
+      memcpy(&tmp_data[RGBP_base + i * 8], &RGB_row_addr, 8);
+      memcpy(&tmp_data[rgbp_base + i * 8], &rgb_row_addr, 8);
     }
+
+    return tmp_data;
   }
 
   array<uint64_t, 3> read_addr(int i, int j) override {
@@ -800,7 +797,7 @@ public:
     m_image.save_header(f);
     for (int i = 0; i < m_image.h(); i++) {
       for (int j = 0; j < m_image.w(); j++) {
-        size_t pix = i * m_image.w() + j;
+        size_t pix{idx(i, j)};
         size_t base = rgb_base + pix * 4;
         f.put(data[base + 0]);
         f.put(data[base + 1]);
@@ -809,23 +806,7 @@ public:
     }
   }
 
-  void print_stats(const string &str) const override {
-    // clang-format off
-    double total_time = static_cast<double>((lru.mem_access / 3.0)) * 100 * 1e-9 + static_cast<double>(pagetable.page_faults * 10 * 1e-3);
-    cout << endl;
-    cout << "+++ " << str << endl;
-    cout << "    " << "Total number of memory accesses: "
-         << static_cast<uint64_t>(lru.mem_access / 3.0)
-         << endl; // divide by 3 because 1 pix = 1 acc
-    cout << "    "
-         << "Total number of page faults:     " << pagetable.page_faults
-         << endl;
-    cout << "    " << "Page fault rate (percentage):    "
-         << (pagetable.page_faults / static_cast<double>(lru.mem_access / 3.0)) * 100
-         << endl;
-    cout << "    " << "Total memory access time:        " << setprecision(9) << total_time << endl;
-    // clang-format on
-  }
+  [[nodiscard]] double access_divisor() const noexcept override { return 3.0; }
 };
 
 void calc_avg(array<uint64_t, 3> &avg, int counter) {
@@ -916,6 +897,7 @@ int main(int argc, char **argv) {
   cout << "+++ k = " << radius << " f = " << no_frames << endl;
 
   Image image{filepath};
+  MAX_PAGES = image.w() * image.h() * 6 + image.h() * 8 * 6;
   unique_ptr<PhysicalMemory> worker{SchemeFactory(scheme, no_frames, image)};
 
   for (int i = 0; i < image.h(); i++) {
