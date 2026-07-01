@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -172,14 +173,14 @@ public:
     return frame;
   }
 
-  [[nodiscard]] frame_t *insert(size_t page_id, array<uint8_t, PAGE_SIZE> data,
-                                PageTable &pt) {
+  [[nodiscard]] frame_t *
+  insert(size_t page_id, array<uint8_t, PAGE_SIZE> &&data, PageTable &pt) {
     if (frames_used >= frames_available) {
       frame_t *tmp = pop();
       pt.remove(tmp);
       delete tmp;
     }
-    return push(page_id, data);
+    return push(page_id, std::move(data));
   }
 
   void print() const noexcept {
@@ -228,13 +229,9 @@ private:
     return f->data[d];
   }
 
-  [[nodiscard]] frame_t *push(size_t page_id, array<uint8_t, PAGE_SIZE> data) {
-    frame_t *tmp{new frame_t};
-
-    tmp->data = std::move(data);
-    tmp->next = head;
-    tmp->prev = nullptr;
-    tmp->page_id = page_id;
+  [[nodiscard]] frame_t *push(size_t page_id,
+                              array<uint8_t, PAGE_SIZE> &&data) {
+    frame_t *tmp{new frame_t{page_id, head, nullptr, std::move(data)}};
 
     if (head != nullptr) {
       head->prev = tmp;
