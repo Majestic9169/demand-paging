@@ -31,7 +31,7 @@ inline void LOG_TIME() {
   const auto elapsed{clock::now() - start};
   const auto seconds{std::chrono::duration<double>(elapsed).count()};
 
-  printf("[" BBLU "%12.6f" COLOR_RESET "] ", seconds);
+  printf("[" BBLU "%10.6f" COLOR_RESET "] ", seconds);
 }
 
 #define INFO(fmt, ...)                                                         \
@@ -173,10 +173,10 @@ public:
   }
 
   [[nodiscard]] frame_t *insert(size_t page_id, array<uint8_t, PAGE_SIZE> data,
-                                std::shared_ptr<PageTable> pt) {
+                                PageTable &pt) {
     if (frames_used >= frames_available) {
       frame_t *tmp = pop();
-      pt->remove(tmp);
+      pt.remove(tmp);
       delete tmp;
     }
     return push(page_id, data);
@@ -267,8 +267,7 @@ private:
 class PhysicalMemory {
 public:
   PhysicalMemory(int f, const Image &image)
-      : m_image(image), lru(f), pagetable(make_shared<PageTable>(MAX_PAGES)),
-        data{} {}
+      : m_image(image), lru(f), pagetable(MAX_PAGES), data{} {}
 
   virtual ~PhysicalMemory() = default;
 
@@ -280,12 +279,12 @@ public:
     size_t page_id = addr >> 12;
     size_t offset = addr & 0x0FFF;
 
-    frame_t *f = pagetable->find(page_id);
+    frame_t *f = pagetable.find(page_id);
     if (f != nullptr) {
       return lru.fetch(f, offset);
     } else {
       f = lru.insert(page_id, load_page(page_id), pagetable);
-      pagetable->insert(page_id, f);
+      pagetable.insert(page_id, f);
       return lru.fetch(f, offset);
     }
   }
@@ -294,10 +293,10 @@ public:
     size_t page_id = addr >> 12;
     size_t offset = addr & 0x0FFF;
 
-    frame_t *f = pagetable->find(page_id);
+    frame_t *f = pagetable.find(page_id);
     if (f == nullptr) {
       f = lru.insert(page_id, load_page(page_id), pagetable);
-      pagetable->insert(page_id, f);
+      pagetable.insert(page_id, f);
     }
 
     lru.fetch(f, offset);
@@ -313,12 +312,12 @@ public:
     size_t page_id = addr >> 12;
     size_t offset = addr & 0x0FFF;
 
-    frame_t *f = pagetable->find(page_id);
+    frame_t *f = pagetable.find(page_id);
     if (f != nullptr) {
       lru.write(val, f, offset);
     } else {
       f = lru.insert(page_id, load_page(page_id), pagetable);
-      pagetable->insert(page_id, f);
+      pagetable.insert(page_id, f);
       lru.write(val, f, offset);
     }
 
@@ -329,11 +328,11 @@ public:
   void print_stats(std::string_view str) const noexcept {
     // clang-format off
     const double accesses{static_cast<double>(lru.mem_access()) / access_divisor()};
-    const double total_time{accesses * 100.0 * 1e-9 + static_cast<double>(pagetable->page_faults()) * 10 * 1e-3};
+    const double total_time{accesses * 100.0 * 1e-9 + static_cast<double>(pagetable.page_faults()) * 10 * 1e-3};
     INFO("%s", str.data());
     INFO("Total number of memory accesses: %0.0f", accesses);
-    INFO("Total number of page faults:     %lu", pagetable->page_faults());
-    INFO("Page fault rate (percentage):    %0.6f", (static_cast<double>(pagetable->page_faults()) / accesses) * 100);
+    INFO("Total number of page faults:     %lu", pagetable.page_faults());
+    INFO("Page fault rate (percentage):    %0.6f", (static_cast<double>(pagetable.page_faults()) / accesses) * 100);
     INFO("Total memory access time:        %0.9f", total_time);
     // clang-format on
   }
@@ -392,7 +391,7 @@ protected:
   const Image &m_image;
   // internal structures
   LRUBuffer lru;
-  std::shared_ptr<PageTable> pagetable;
+  PageTable pagetable;
   // actual file data and helpful pointers
   vector<uint8_t> data;
   size_t in_image_base{0};
@@ -860,7 +859,7 @@ int main(int argc, char **argv) {
     exit(-2);
   }
 
-  cout << "+++ k = " << radius << " f = " << no_frames << endl;
+  INFO("k = %lu f = %d", radius, no_frames);
 
   Image image{filepath};
   MAX_PAGES = image.w() * image.h() * 6 + image.h() * 8 * 6;

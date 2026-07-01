@@ -42,14 +42,16 @@ usage: ./LRU [options]... [file]
 ## Statistics 
 
 ```c
-❯ ./LRU -k 5 -f 4096 -s 1 infile.ppm
-+++ k = 5 f = 4096
-+++ infile.ppm filetype: P6 | 1000x665 (255)
-+++ Scheme 1:
-    Total number of memory accesses: 162721878
-    Total number of page faults:     975
-    Page fault rate (percentage):    0.000599182
-    Total memory access time:        26.0221878
+❯ ./LRU.out -k 5 -f 4096 -s 1 forest.ppm
+[  0.000000] k = 5 f = 4096
+[  0.000038] forest.ppm filetype: P6 | 1000x665 (255)
+[  0.004637] image file converted to raw vector
+[  0.013879] Loaded image into scheme layout
+[  0.717203] Scheme 1:
+[  0.717221] Total number of memory accesses: 162721878
+[  0.717225] Total number of page faults:     975
+[  0.717228] Page fault rate (percentage):    0.000599
+[  0.717231] Total memory access time:        26.022187800
 ```
 
 Everything is fairly straightforward except for the total memory access time. Our assignment told us to estimate the cost of each operation assuming the 
