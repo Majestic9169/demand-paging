@@ -141,7 +141,9 @@ private:
 
 class LRUBuffer {
 public:
-  LRUBuffer(const int f) : frames_available(f) {}
+  LRUBuffer(const int f) : frames_available(f) {
+    INFO("lru buffer initialized");
+  }
 
   ~LRUBuffer() {
     frame_t *curr{head};
